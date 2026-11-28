@@ -8330,8 +8330,16 @@ def subs_debug():
 @app.get("/subs/diag")
 def subs_diag():
     """تشخيص من المتصفح: /subs/diag?pw=<APP_PASS>&type=movie&id=337401  (id = رقم TMDB). بيجرّب كل مصدر وبيحمّل أول ترجمتين منه."""
-    if not ADMIN_OK or not hmac.compare_digest(str(request.args.get("pw", "")), str(APP_PASS)):
+    if not ADMIN_OK or not hmac.compare_digest(str(request.args.get("pw", "")).encode("utf-8"), str(APP_PASS).encode("utf-8")):
         return Response("forbidden", status=403, mimetype="text/plain")
+    try:
+        return _subs_diag_run()
+    except Exception as ex:
+        import traceback
+        return Response("diag error:\n" + traceback.format_exc()[-1500:], status=200, mimetype="text/plain")
+
+
+def _subs_diag_run():
     from concurrent.futures import ThreadPoolExecutor
     typ, tid = request.args.get("type", "movie"), request.args.get("id", "")
     s_, e_ = request.args.get("s", ""), request.args.get("e", "")
