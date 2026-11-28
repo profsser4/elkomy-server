@@ -1506,7 +1506,7 @@ def mask_for_members(resp):
     return resp
 
 
-IMDBFIX_FILE = os.path.join(DATA_DIR, "imdbfix.json")
+IMDBFIX_FILE = os.path.join(DATA_DIR, "imdbfix2.json")   # v2: الملف القديم كان فيه أرقام غلط (مطابقة مرنة)
 IMDBFIX_LOCK = threading.Lock()
 
 
@@ -5782,6 +5782,14 @@ def st_streams():
     tmdb = request.args.get("tmdb", "")
     s, e = request.args.get("s", ""), request.args.get("e", "")
     imdb_ok, tmdb_ok = bool(re.fullmatch(r"tt\d+", imdb)), bool(re.fullmatch(r"\d{1,9}", tmdb))
+    if not imdb_ok and tmdb_ok and TMDB_KEY:
+        # TMDB هو الأساس: لو مفيش IMDb نجيبه من TMDB، لأن Torrentio/Comet/Meteor وغيرهم بيفهموا IMDb بس
+        # (من غيره كانوا بيرجّعوا رد فاضي لأننا بنبعتلهم tmdb:ID وهما مش بيفهموه)
+        try:
+            imdb = _imdb_of("tv" if request.args.get("type") == "tv" else "movie", tmdb) or ""
+            imdb_ok = bool(re.fullmatch(r"tt\d+", imdb))
+        except Exception:
+            imdb = ""
     aid_req = request.args.get("aid", "")[:40]
     mid_req = request.args.get("mid", "")
     mid_ok = bool(aid_req) and bool(re.fullmatch(r"[\w:.\-]{1,80}", mid_req))
@@ -5857,7 +5865,15 @@ def st_streams():
                 if code != 200:
                     continue
                 got200 = True
-                streams_ = r.json().get("streams") or []
+                try:
+                    j_ = r.json()
+                except Exception:
+                    j_ = {}
+                # بعض الإضافات (زي TMDB Collections) ممكن ترجّع list أو شكل تاني: مانكسرش بـ AttributeError
+                streams_ = (j_.get("streams") if isinstance(j_, dict) else None) or []
+                if not isinstance(streams_, list):
+                    streams_ = []
+                streams_ = [x_ for x_ in streams_ if isinstance(x_, dict)]
                 if streams_:
                     break          # رد فيه نتايج: كفاية. غير كده نجرّب الرقم التاني (TMDB/IMDb)
             if not got200:
@@ -7313,7 +7329,7 @@ def _imdb_find(typ, tid, titles, year):
                 continue
             ym = re.match(r"(\d{4})", str(x.get("year") or x.get("releaseInfo") or ""))
             y = int(ym.group(1)) if ym else 0
-            if yr and y and abs(y - yr) > 1:
+            if yr and (not y or abs(y - yr) > 1):
                 continue
             hit = iid
             break
