@@ -694,7 +694,7 @@ def needs_admin(path, method):
 @app.before_request
 def guard():
     open_paths = ("/", "/auth", "/ud/beacon")
-    if request.method == "OPTIONS" or request.path in open_paths or request.path.startswith(("/subx/", "/auth/", "/px/", "/cron/")):
+    if request.method == "OPTIONS" or request.path in open_paths or request.path.startswith(("/subx/", "/auth/", "/px/", "/cron/", "/subs/diag")):
         return None
     who, why, _rec, _sid = read_token_ex(request.headers.get("X-Token", ""))
     if not who:
@@ -8327,12 +8327,55 @@ def subs_debug():
     return jsonify(rep)
 
 
+@app.get("/subs/diag")
+def subs_diag():
+    """تشخيص من المتصفح: /subs/diag?pw=<APP_PASS>&type=movie&id=337401  (id = رقم TMDB). بيجرّب كل مصدر وبيحمّل أول ترجمتين منه."""
+    if not ADMIN_OK or not hmac.compare_digest(str(request.args.get("pw", "")), str(APP_PASS)):
+        return Response("forbidden", status=403, mimetype="text/plain")
+    from concurrent.futures import ThreadPoolExecutor
+    typ, tid = request.args.get("type", "movie"), request.args.get("id", "")
+    s_, e_ = request.args.get("s", ""), request.args.get("e", "")
+    rep = {"tmdb_key": bool(TMDB_KEY), "subdl_key": bool(SUBDL_KEY), "wyzie_key": bool(WYZIE_KEY),
+           "subdl_blocked": time.time() < SUBDL_BLOCK["until"], "proxy": bool(os.environ.get("SUB_PROXY"))}
+    try:
+        rep["imdb"] = _imdb_of(typ, tid) if str(tid).isdigit() else ""
+    except Exception as ex:
+        rep["imdb"] = "error: " + str(ex)[:100]
+
+    def test(nf):
+        nm, fn = nf
+        t0 = time.time()
+        try:
+            its = fn(typ, tid, s_, e_, "AR")
+        except Exception as ex:
+            return nm, {"list": "error: " + str(ex)[:140], "ms": int((time.time() - t0) * 1000)}
+        r = {"list": len(its), "ms": int((time.time() - t0) * 1000), "download": []}
+        for x in its[:2]:
+            try:
+                txt, _ = build_sub(x["u"], int(s_) if s_.isdigit() else None, int(e_) if e_.isdigit() else None, True, "srt", 0.0, 1.0)
+                r["download"].append("ok %d bytes" % len(txt))
+            except Exception as ex:
+                r["download"].append("FAIL: " + str(ex)[:120])
+        return nm, r
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        for nm, r in ex.map(test, _src_fns()):
+            rep[nm] = r
+    if SUBDL_KEY:
+        try:
+            base = {"api_key": SUBDL_KEY, "languages": "AR", "tmdb_id": tid, "type": typ}
+            rep["subdl"] = {"list": len(sub_items(subdl_call(base)))}
+        except Exception as ex:
+            rep["subdl"] = {"list": "error: " + str(ex)[:140]}
+    return Response(json.dumps(rep, ensure_ascii=False, indent=1), mimetype="application/json")
+
+
 def get_zip(u):
     if u in ZIP_CACHE:
         return ZIP_CACHE[u]
     if u.startswith(EXT_PREFIX):
         url = _ext_url(u)
-        r = requests.get(url, timeout=30, headers=SUB_UA)
+        _px = (os.environ.get("SUB_PROXY") or "").strip()      # اختياري: بروكسي لو YIFY/غيره بيحظر عنوان السيرفر
+        r = requests.get(url, timeout=30, headers=SUB_UA, **({"proxies": {"http": _px, "https": _px}} if _px else {}))
         if r.status_code != 200:
             raise Exception("تحميل الترجمة فشل (%s)" % r.status_code)
         data = r.content
@@ -9365,7 +9408,7 @@ def subx_pack():
     if ext:
         exr = ThreadPoolExecutor(max_workers=8)
         futs = {exr.submit(check, x): x for x in ext}
-        wait(list(futs), timeout=15)
+        wait(list(futs), timeout=7)
         exr.shutdown(wait=False)
         for f, x in futs.items():
             err = f.result() if f.done() else "timeout"
@@ -9373,6 +9416,8 @@ def subx_pack():
                 bad.add(x["u"])
                 failed.append({"a": x.get("author", ""), "e": err})
     items = [x for x in pool if x["u"] not in bad][:12]
+    if not items:                                  # قايمة فاضية أسوأ من ترجمة ممكن تفشل: نرجّع المرشّحين زي ما هم
+        items = pool[:12]
     if failed:
         print("subx_pack dropped %d failing subs: %s" % (len(failed), failed[:6]))
     out = [{"n": x["name"], "a": x.get("author", ""), "u": x["u"], "l": x.get("lang", ""), "f": bool(x.get("full")),
