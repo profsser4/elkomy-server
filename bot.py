@@ -7941,10 +7941,280 @@ def yify_items(typ, tid, s, e, lang):
              "season": None, "episode": None, "full": False} for _, h, nm in rows[:10]]
 
 
+# ===== WatchSoMuch (ترجمات + فهرس الأفلام) =====
+# صفحة الترجمة بتاعتهم HTML عادي: {SUBS}/Subs/?mid=<رقم WSM>&s=&e=&l=ar  وفيها روابط .srt مباشرة (فيها عربي).
+# رقم WSM (mid) بنجيبه من فهرس الموقع (Includes/MovieData.aspx) بالاسم والسنة. لو التحليل فشل، افتح /wsm/debug عشان نشوف الرد الخام.
+WSM_BASES = [b.strip().rstrip("/") for b in os.environ.get("WSM_BASES", "https://watchsomuch.tv,https://watchsomuch.to").split(",") if b.strip()]
+WSM_SUBS_BASE = os.environ.get("WSM_SUBS_BASE", "https://watchsomuch.tv").rstrip("/")
+_WSM = {"idx": None, "t": 0.0, "dbg": {}}
+_WSM_MID = {}
+_LZ_B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
+_LZ_URI = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-$"
+
+
+def _lz_decompress(length, reset, getv):
+    """LZString.decompress (نسخة بايثون من الخوارزمية الأصلية)."""
+    dic = {0: 0, 1: 1, 2: 2}
+    enlarge, size, nbits = 4, 4, 3
+    result = []
+    st = {"val": getv(0), "pos": reset, "idx": 1}
+
+    def read(n):
+        bits, power, maxp = 0, 1, 1 << n
+        while power != maxp:
+            resb = st["val"] & st["pos"]
+            st["pos"] >>= 1
+            if st["pos"] == 0:
+                st["pos"] = reset
+                st["val"] = getv(st["idx"])
+                st["idx"] += 1
+            bits |= (1 if resb > 0 else 0) * power
+            power <<= 1
+        return bits
+
+    nxt = read(2)
+    if nxt == 0:
+        c = chr(read(8))
+    elif nxt == 1:
+        c = chr(read(16))
+    else:
+        return ""
+    dic[3] = c
+    w = c
+    result.append(c)
+    while True:
+        if st["idx"] > length:
+            return ""
+        c = read(nbits)
+        if c == 0:
+            dic[size] = chr(read(8))
+            size += 1
+            c = size - 1
+            enlarge -= 1
+        elif c == 1:
+            dic[size] = chr(read(16))
+            size += 1
+            c = size - 1
+            enlarge -= 1
+        elif c == 2:
+            return "".join(result)
+        if enlarge == 0:
+            enlarge = 1 << nbits
+            nbits += 1
+        if c in dic:
+            entry = dic[c]
+        elif c == size:
+            entry = w + w[0]
+        else:
+            return None
+        result.append(entry)
+        dic[size] = w + entry[0]
+        size += 1
+        enlarge -= 1
+        w = entry
+        if enlarge == 0:
+            enlarge = 1 << nbits
+            nbits += 1
+
+
+def _lz_try(s, how):
+    try:
+        if how == "b64":
+            s = re.sub(r"[^A-Za-z0-9+/=]", "", s)
+            return _lz_decompress(len(s), 32, lambda i: _LZ_B64.find(s[i]) if i < len(s) else 0)
+        if how == "uri":
+            s = s.replace(" ", "+")
+            return _lz_decompress(len(s), 32, lambda i: _LZ_URI.find(s[i]) if i < len(s) else 0)
+        if how == "utf16":
+            return _lz_decompress(len(s), 16384, lambda i: (ord(s[i]) - 32) if i < len(s) else 0)
+    except Exception:
+        return None
+    return None
+
+
+def _wsm_rows_from(obj):
+    """بيرجّع قايمة الصفوف لو الشكل [[id,title,..,year,..],...] (الحقول من كود الموقع: 0=id 1=title 3=year 28=type)."""
+    if isinstance(obj, dict):
+        for v in obj.values():
+            r = _wsm_rows_from(v)
+            if r:
+                return r
+        return None
+    if isinstance(obj, list) and len(obj) > 20 and all(isinstance(x, list) for x in obj[:5]):
+        if all(len(x) > 4 for x in obj[:5]) and str(obj[0][0]).isdigit():
+            return obj
+    return None
+
+
+def _wsm_parse_index(text, dbg):
+    cands = [("whole", text)]
+    for m in re.finditer(r"([\"'])((?:\\.|(?!\1).){200,})\1", text, re.S):
+        cands.append(("literal", m.group(2)))
+    dbg["literals"] = len(cands) - 1
+    for kind, c in cands[:30]:
+        for how in ("json", "b64", "uri", "utf16"):
+            try:
+                raw = c if how == "json" else _lz_try(c, how)
+                if not raw:
+                    continue
+                if how == "json":
+                    # ممكن يكون JS (var x = [[...]]) فنقتطع أول [ لآخر ]
+                    i, j = raw.find("[["), raw.rfind("]]")
+                    if i < 0 or j < 0:
+                        continue
+                    raw = raw[i:j + 2]
+                rows = _wsm_rows_from(json.loads(raw))
+                if rows:
+                    dbg["decoded"] = "%s/%s" % (kind, how)
+                    return rows
+            except Exception:
+                continue
+    return None
+
+
+def _wsm_get(path, timeout=25):
+    last = None
+    for b in WSM_BASES:
+        try:
+            r = requests.get(b + path, timeout=timeout, headers=SUB_UA)
+            last = (b, r)
+            if r.status_code == 200 and r.text:
+                return b, r
+        except requests.RequestException as ex:
+            last = (b, ex)
+    return None, last
+
+
+def _wsm_index():
+    if _WSM["idx"] is not None and time.time() - _WSM["t"] < 6 * 3600:
+        return _WSM["idx"]
+    dbg = {}
+    b, r = _wsm_get("/Includes/MovieData.aspx?t=0", timeout=60)
+    if not b:
+        dbg["error"] = "مفيش رد 200 من الموقع: %s" % (getattr(r[1], "status_code", r[1]) if r else "")
+        _WSM["dbg"] = dbg
+        return _WSM["idx"] or []
+    txt = r.text
+    dbg.update(base=b, bytes=len(txt), head=txt[:300])
+    rows = _wsm_parse_index(txt, dbg)
+    if not rows:
+        dbg["error"] = "مقدرتش أفك شكل البيانات"
+        _WSM["dbg"] = dbg
+        return _WSM["idx"] or []
+    idx = []
+    for x in rows:
+        try:
+            ty = int(x[28]) if len(x) > 28 and str(x[28]).lstrip("-").isdigit() else 0
+            idx.append((str(x[0]), str(x[1]), int(str(x[3])[:4]) if str(x[3])[:4].isdigit() else 0, ty))
+        except Exception:
+            continue
+    dbg["rows"] = len(idx)
+    _WSM.update(idx=idx, t=time.time(), dbg=dbg)
+    return idx
+
+
+def _wsm_norm(t):
+    return re.sub(r"[^a-z0-9]+", "", (t or "").lower())
+
+
+def wsm_find(title, year, typ):
+    key = (_wsm_norm(title), str(year or ""), typ)
+    if key in _WSM_MID:
+        return _WSM_MID[key]
+    n, y = _wsm_norm(title), int(year) if str(year or "").isdigit() else 0
+    best = None
+    for mid, t, yr, ty in _wsm_index():
+        if _wsm_norm(t) != n or not n:
+            continue
+        if y and yr and abs(yr - y) > 1:
+            continue
+        score = (0 if (ty in (0, 1)) == (typ == "movie") else 1, abs(yr - y) if (y and yr) else 5)
+        if best is None or score < best[0]:
+            best = (score, mid)
+    mid = best[1] if best else ""
+    if len(_WSM_MID) > 2000:
+        _WSM_MID.clear()
+    _WSM_MID[key] = mid
+    return mid
+
+
+def wsm_subs_list(mid, lang="ar", s="", e=""):
+    url = "%s/Subs/?mid=%s&s=%s&e=%s&l=%s" % (WSM_SUBS_BASE, mid, s if str(s).isdigit() else "", e if str(e).isdigit() else "", (lang or "ar").lower()[:2])
+    r = requests.get(url, timeout=20, headers=SUB_UA)
+    if r.status_code != 200:
+        return []
+    out, seen = [], set()
+    for m in re.finditer(r"(?:https?:)?//[A-Za-z0-9.\-]+/Subs/(\d+)-(\d+)(-null)?-([a-z]{2})\.srt[^\s\"'<>)]*|/Subs/(\d+)-(\d+)(-null)?-([a-z]{2})\.srt[^\s\"'<>)]*", r.text):
+        raw = m.group(0)
+        sid = m.group(2) or m.group(6)
+        nul = bool(m.group(3) or m.group(7))
+        lg = (m.group(4) or m.group(8) or "").lower()
+        if not sid or sid in seen or lg != (lang or "ar").lower()[:2]:
+            continue
+        seen.add(sid)
+        if raw.startswith("//"):
+            raw = "https:" + raw
+        elif raw.startswith("/"):
+            raw = WSM_SUBS_BASE + raw
+        ctx = re.sub(r"<[^>]+>", " ", r.text[max(0, m.start() - 400):m.start()])
+        src = "Original" if "Original" in ctx[-200:] else ("Torrent" if "Torrent" in ctx[-200:] else "Uploaded")
+        out.append((nul, src, sid, raw))
+    out.sort(key=lambda x: (x[0], {"Original": 0, "Torrent": 1, "Uploaded": 2}[x[1]]))
+    return out
+
+
+def wsm_items(typ, tid, s, e, lang):
+    """ترجمات WatchSoMuch (من غير مفتاح ولا حد يومي). بتتجاب بالاسم الإنجليزي والسنة من TMDB."""
+    if typ not in ("movie", "tv") or not str(tid).isdigit() or not TMDB_KEY:
+        return []
+    d = tmdb_get("/%s/%s" % (typ, tid), language="en-US")
+    title = d.get("title") or d.get("name") or ""
+    year = (d.get("release_date") or d.get("first_air_date") or "")[:4]
+    mid = wsm_find(title, year, typ)
+    if not mid:
+        return []
+    lg = str(lang).split(",")[0].lower()[:2] or "ar"
+    rows = wsm_subs_list(mid, lg, s, e)
+    si = int(s) if str(s).isdigit() else None
+    ei = int(e) if str(e).isdigit() else None
+    return [{"u": _ext_u(url), "name": "WSM \u00b7 %s%s" % (src, " (NULL)" if nul else ""), "lang": lg.upper(),
+             "author": "WatchSoMuch", "season": si, "episode": ei, "full": False} for nul, src, sid, url in rows[:12]]
+
+
+@app.get("/wsm/search")
+def wsm_search():
+    q, y = _wsm_norm(request.args.get("q", "")), request.args.get("year", "")
+    if not q:
+        return jsonify(results=[])
+    out = []
+    for mid, t, yr, ty in _wsm_index():
+        n = _wsm_norm(t)
+        if q in n and (not y.isdigit() or not yr or abs(yr - int(y)) <= 1):
+            out.append({"mid": mid, "title": t, "year": yr, "type": ty})
+            if len(out) >= 40:
+                break
+    return jsonify(results=out, rows=len(_WSM["idx"] or []))
+
+
+@app.get("/wsm/subs")
+def wsm_subs_route():
+    mid = re.sub(r"\D", "", request.args.get("mid", ""))
+    if not mid:
+        return jsonify(error="mid ناقص"), 400
+    rows = wsm_subs_list(mid, request.args.get("l", "ar"), request.args.get("s", ""), request.args.get("e", ""))
+    return jsonify(items=[{"null": n, "source": s_, "id": i, "url": u} for n, s_, i, u in rows])
+
+
+@app.get("/wsm/debug")
+def wsm_debug():
+    idx = _wsm_index()
+    return jsonify(rows=len(idx), dbg=_WSM["dbg"], sample=idx[:3])
+
+
 def extra_sources(typ, tid, s, e, lang):
     """كل المصادر المجانية الإضافية بالتوازي، مدموجة بالتبادل (واحدة من كل مصدر)."""
     from concurrent.futures import ThreadPoolExecutor
-    fns = [os3_items, podnapisi_items, yify_items] + ([wyzie_items] if WYZIE_KEY else [])
+    fns = [wsm_items, os3_items, podnapisi_items, yify_items] + ([wyzie_items] if WYZIE_KEY else [])
     res = []
 
     def run(f):
@@ -8262,8 +8532,6 @@ def _tmdb_resolve(title, year, typ):
 
 @app.get("/subs")
 def subs():
-    if not SUBDL_KEY:
-        return jsonify(error="SUBDL_KEY مش متضاف في Variables على Railway"), 500
     lang = re.sub(r"[^A-Za-z,]", "", request.args.get("lang", "AR")).upper()
     lang = lang or "AR"
     typ = request.args.get("type", "")
@@ -8306,7 +8574,7 @@ def subs():
     s_i = int(s) if s.isdigit() else None
     e_i = int(e) if e.isdigit() else None
     items, mode, err = [], "none", None
-    blocked = time.time() < SUBDL_BLOCK["until"]
+    blocked = (not SUBDL_KEY) or time.time() < SUBDL_BLOCK["until"]
     if not blocked:
         try:
             items, mode = subdl_search(base, s_i, e_i, is_tv)
@@ -8327,7 +8595,9 @@ def subs():
         mode = "extra" if extra else "none"
     elif extra:
         # أول نتيجة SubDL، وبعدها أحسن نتيجة OpenSubtitles (احتياطي لو SubDL فشل في التحميل)، وبعدين الباقي
-        items = items[:1] + extra[:1] + items[1:] + extra[1:]
+        wsm_ = [x for x in extra if x.get("author") == "WatchSoMuch"]
+        rest_ = [x for x in extra if x.get("author") != "WatchSoMuch"]
+        items = wsm_[:3] + items[:1] + rest_[:1] + items[1:] + wsm_[3:] + rest_[1:]
         mode = mode if mode != "none" else "extra"
     if err and not items:
         return jsonify(error=err), 500
