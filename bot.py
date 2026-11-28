@@ -9342,14 +9342,42 @@ def subx_pack():
     for x in ranked:
         by_src.setdefault(x.get("author") or "?", []).append(x)
     groups = sorted(by_src.values(), key=lambda g_: -(g_[0].get("_sc") or 0))
-    items = []
+    pool = []
     for i in range(max((len(g_) for g_ in groups), default=0)):
         for g_ in groups:
-            if i < len(g_) and len(items) < 14:
-                items.append(g_[i])
+            if i < len(g_) and len(pool) < 24:
+                pool.append(g_[i])
+    # نتأكد إن الترجمات الخارجية (غير SubDL) بتتحمّل فعلاً من السيرفر قبل ما نعرضها: قبل كده ترجمة مش بتتحمّل
+    # (مثلاً YIFY محجوبة على السيرفر) كانت بتظهر في القايمة وبعدين المشغّل يقول HTTP 502 وماتظهرش ترجمة.
+    # بنحمّلها بالتوازي وبتتخزّن (فالتشغيل بعدها فوري). ترجمات SubDL ما بنجرّبهاش هنا عشان حد التحميل اليومي.
+    se_i = int(se) if str(se).isdigit() else None
+    ep_i = int(ep) if str(ep).isdigit() else None
+
+    def check(x):
+        try:
+            build_sub(x["u"], se_i, ep_i, "ar" in str(x.get("lang", "")).lower(), "srt", 0.0, 1.0)
+            return None
+        except Exception as ex:
+            return str(ex)[:100] or "error"
+    from concurrent.futures import ThreadPoolExecutor, wait
+    ext = [x for x in pool if str(x.get("u", "")).startswith(EXT_PREFIX)][:14]
+    bad, failed = set(), []
+    if ext:
+        exr = ThreadPoolExecutor(max_workers=8)
+        futs = {exr.submit(check, x): x for x in ext}
+        wait(list(futs), timeout=15)
+        exr.shutdown(wait=False)
+        for f, x in futs.items():
+            err = f.result() if f.done() else "timeout"
+            if err:
+                bad.add(x["u"])
+                failed.append({"a": x.get("author", ""), "e": err})
+    items = [x for x in pool if x["u"] not in bad][:12]
+    if failed:
+        print("subx_pack dropped %d failing subs: %s" % (len(failed), failed[:6]))
     out = [{"n": x["name"], "a": x.get("author", ""), "u": x["u"], "l": x.get("lang", ""), "f": bool(x.get("full")),
             "url": _subx_url(x["u"], se, ep, x.get("lang") or "AR")} for x in items]
-    return jsonify(items=out, mode=d.get("mode", ""))
+    return jsonify(items=out, mode=d.get("mode", ""), failed=failed)
 
 
 @app.route("/subx/auto", methods=["POST", "GET"])
