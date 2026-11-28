@@ -5816,21 +5816,27 @@ def st_streams():
     for a_ in st_load()["addons"]:
         all_keys |= {m.group(2) for m in DEBRID_RX.finditer(
             unquote(urlparse(a_["base"]).path))}
+    all_keys = {k for k in all_keys if len(k) >= 8}   # مفتاح قصير كان بيطابق أي رابط ويشيل كل الإضافات
     low_keys = {k.lower() for k in all_keys}
+    why = {}
 
     def usable(a):
+        nm_ = a.get("name") or a.get("id")
         if aid_req and a.get("id") != aid_req:
             return False                 # العمل من قسم إضافة معيّنة: مانجيبش نتايج من إضافات تانية
         if is_solo(a) and a.get("id") != aid_req:
-            return False                 # Aradeb لوحدها: مش بتدخل في البحث المجمّع
+            why[nm_] = "إضافة solo (مش بتدخل في البحث المجمّع)"
+            return False
         if not a.get("stream"):
+            why[nm_] = "الإضافة مش بتدي streams (manifest من غير resource اسمه stream)"
             return False
         if a.get("types") and typ not in a["types"]:
+            why[nm_] = f"الإضافة بتدعم {a['types']} بس والمطلوب {typ}"
             return False
-        if own and st_plain_base(a["base"]) == a["base"] and any(
-                k in unquote(a["base"]) for k in all_keys):
+        if not mid_for(a):
+            why[nm_] = f"البادئات {a.get('prefixes')} مش متوافقة مع الرقم المتاح"
             return False
-        return mid_for(a) is not None
+        return True
 
     def one(a):
         qb = st_plain_base(a["base"]) if own else a["base"]
@@ -5900,7 +5906,13 @@ def st_streams():
     if not addons:
         if not imdb_ok:
             return jsonify(error="المسلسل/الفيلم ده ملوش رقم IMDb، وإضافاتك بتدوّر برقم IMDb بس. جرّب البحث بالاسم الإنجليزي في التورنت، أو ضيف إضافة مصادر بتدعم رقم TMDB (زي Nuvio).")
-        return jsonify(error="مفيش مصادر متاحة للنوع ده حالياً.")
+        total = len(st_load()["addons"])
+        msg = "مفيش مصادر متاحة للنوع ده حالياً."
+        if total == 0:
+            msg += " (مفيش أي إضافة مضافة في المصدر الحالي «%s» — تأكد من تبويب الإضافات)" % st_load().get("_src")
+        elif is_admin and why:
+            msg += " الأسباب: " + " | ".join(f"{k}: {v}" for k, v in list(why.items())[:5])
+        return jsonify(error=msg)
     with ThreadPoolExecutor(max_workers=6) as ex:
         parts = list(ex.map(one, addons))
     res = [i for p, _ in parts for i in p]
