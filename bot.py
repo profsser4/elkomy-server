@@ -5899,7 +5899,7 @@ def st_streams():
     addons = [a for a in st_load()["addons"] if usable(a)]
     if not addons:
         if not imdb_ok:
-            return jsonify(error="العمل ده ملوش رقم IMDb، ومفيش إضافة من إضافاتك بتدعم رقم TMDB (idPrefixes فيها tmdb). ضيف إضافة Nuvio بتدعمه.")
+            return jsonify(error="المسلسل/الفيلم ده ملوش رقم IMDb، وإضافاتك بتدوّر برقم IMDb بس. جرّب البحث بالاسم الإنجليزي في التورنت، أو ضيف إضافة مصادر بتدعم رقم TMDB (زي Nuvio).")
         return jsonify(error="مفيش مصادر متاحة للنوع ده حالياً.")
     with ThreadPoolExecutor(max_workers=6) as ex:
         parts = list(ex.map(one, addons))
