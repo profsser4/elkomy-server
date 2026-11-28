@@ -9200,7 +9200,7 @@ def _as_cpath(key):
     return os.path.join(DATA_DIR, "autosync_%s.json" % key)
 
 
-def _as_worker(key, u, src, se, ep, lang, dur):
+def _as_worker(key, u, src, se, ep, lang, dur, pref=None):
     res = None
     try:
         with AS_SEM:
@@ -9211,6 +9211,11 @@ def _as_worker(key, u, src, se, ep, lang, dur):
                 store_save(_as_cpath(key), res)
             except Exception:
                 pass
+            if pref:
+                try:
+                    _pref_from_res(pref[0], pref[1], u, res, lang)
+                except Exception:
+                    pass
     except Exception as ex:
         res = {"ok": False, "reason": "error", "msg": str(ex)[:120]}
     finally:
@@ -9229,6 +9234,92 @@ def _sf_args(b):
     return os.path.join(DATA_DIR, "subfix_%s.json" % k)
 
 
+# ===================== الترجمة المفضّلة للعمل (بتتشارك بين الموبايل والتلفزيون) =====================
+# أي جهاز يظبط الترجمة (يدوي أو بالصوت) بنحفظ: أنهي ترجمة + الإزاحة + السرعة على حسابك للفيلم/الحلقة،
+# والتلفزيون بيقرأها أول ما يشتغل وكل 15 ثانية (فأي تعديل من الموبايل بيوصل الشاشة تلقائي).
+def _pref_norm(k):
+    k = re.sub(r"^(n:|h:)", "", str(k or "").strip().lower())
+    k = re.sub(r"[?#].*$", "", k)
+    k = re.sub(r"\.[a-z0-9]{2,4}$", "", k)
+    return re.sub(r"[^a-z0-9\u0600-\u06ff]+", " ", k).strip()[:200]
+
+
+def _pref_se(v):
+    return "" if v in (None, "None") else str(v)[:6]
+
+
+def _pref_paths(user, b):
+    se, ep = _pref_se(b.get("s")), _pref_se(b.get("e"))
+    ks = []
+    for raw in (b.get("fkey"), b.get("key"), b.get("src")):
+        n = _pref_norm(raw)
+        if n and n not in ks:
+            ks.append(n)
+    return [os.path.join(DATA_DIR, "subpref_%s.json" % hashlib.sha1("|".join((str(user), se, ep, n)).encode()).hexdigest()[:32])
+            for n in ks[:3]]
+
+
+def _pref_load(user, b):
+    for pth in _pref_paths(user, b):
+        try:
+            d = store_load(pth)
+            if isinstance(d, dict) and d.get("u"):
+                return d
+        except Exception:
+            continue
+    return None
+
+
+def _pref_save(user, b, u, shift, scale, lang="", name="", sync=True, manual=False, auto=False, pick=False):
+    try:
+        if not ok_sub_path(str(u)):
+            return None
+        old = _pref_load(user, b)
+        same = bool(old and old.get("u") == u)
+        if same and auto and old.get("manual"):          # الضبط اليدوي بيتقدّم على التلقائي لنفس الترجمة
+            return old
+        if same and pick and old.get("sync"):            # مجرد اختيار نفس الترجمة ما يمسحش ضبطها
+            return old
+        rec = {"u": u, "shift": round(float(shift), 2), "scale": round(float(scale), 6),
+               "lang": str(lang or (old or {}).get("lang") or "AR")[:20] if (same or lang) else "AR",
+               "name": str(name or ((old or {}).get("name") if same else "") or "")[:120],
+               "sync": bool(sync), "manual": bool(manual), "t": int(time.time())}
+        for pth in _pref_paths(user, b):
+            try:
+                store_save(pth, rec)
+            except Exception:
+                pass
+        return rec
+    except Exception:
+        return None
+
+
+def _pref_from_res(user, b, u, res, lang):
+    if not isinstance(res, dict) or not res.get("ok"):
+        return
+    sh = 0.0 if res.get("synced") else res.get("shift", 0)
+    sc = 1.0 if res.get("synced") else res.get("scale", 1)
+    _pref_save(user, {k: b.get(k) for k in ("fkey", "key", "src", "s", "e")}, u, sh, sc, lang, "", True, False, True)
+
+
+@app.get("/sub/pref")
+def sub_pref_get():
+    d = _pref_load(g.user, {"fkey": request.args.get("fkey"), "key": request.args.get("key"),
+                            "s": request.args.get("s"), "e": request.args.get("e")})
+    return jsonify(d or {})
+
+
+@app.post("/sub/pref")
+def sub_pref_set():
+    b = request.get_json(silent=True) or {}
+    u = str(b.get("u", ""))
+    if not ok_sub_path(u):
+        return jsonify(error="رابط ترجمة غير صالح"), 400
+    rec = _pref_save(g.user, b, u, 0, 1, b.get("lang"), b.get("name"), False, False, False, True)
+    return jsonify(ok=bool(rec), t=(rec or {}).get("t", 0))
+
+
+
 @app.post("/sub/fix")
 def sub_fix_save():
     b = request.get_json(silent=True) or {}
@@ -9240,6 +9331,7 @@ def sub_fix_save():
             store_del(p)
         except Exception:
             pass
+        _pref_save(g.user, b, str(b.get("u", "")), 0, 1, b.get("lang"), b.get("name"), False, False, False, False)
         return jsonify(ok=True, cleared=True)
     try:
         sh = float(b.get("shift"))
@@ -9253,7 +9345,8 @@ def sub_fix_save():
                        "by": g.user, "t": int(time.time())})
     except Exception:
         return jsonify(error="تعذّر الحفظ"), 500
-    return jsonify(ok=True)
+    rec = _pref_save(g.user, b, str(b.get("u", "")), sh, sc, b.get("lang"), b.get("name"), True, True)
+    return jsonify(ok=True, t=(rec or {}).get("t", 0))
 
 
 @app.post("/sub/auto")
@@ -9268,6 +9361,9 @@ def sub_auto_start():
             return jsonify(done=True, ok=True, shift=fx.get("shift", 0), scale=fx.get("scale", 1), manual=True)
         except Exception:
             pass
+        pf = _pref_load(g.user, b)          # نفس الترجمة اتظبطت من جهاز تاني (اسم الملف/الرابط مختلف)
+        if pf and pf.get("u") == u and pf.get("sync"):
+            return jsonify(done=True, ok=True, shift=pf.get("shift", 0), scale=pf.get("scale", 1), manual=True)
     if b.get("fixonly"):
         return jsonify(done=True, ok=False, reason="nofix")
     if not AS_FF:
@@ -9275,11 +9371,13 @@ def sub_auto_start():
     if not _as_safe_url(src):
         return jsonify(done=True, ok=False, reason="badsrc")
     se, ep = str(b.get("s", ""))[:6], str(b.get("e", ""))[:6]
-    ident = str(b.get("key") or re.sub(r"[?#].*$", "", src))[:300]
+    ident = str(b.get("fkey") or b.get("key") or re.sub(r"[?#].*$", "", src))[:300]   # اسم الملف الأول: نتيجة واحدة لكل الأجهزة
     key = hashlib.sha1("|".join((u, se, ep, ident)).encode()).hexdigest()[:32]
     if not b.get("force"):
         try:
-            return jsonify(done=True, **store_load(_as_cpath(key)))
+            _c = store_load(_as_cpath(key))
+            _pref_from_res(g.user, b, u, _c, str(b.get("lang", ""))[:20])
+            return jsonify(done=True, **_c)
         except Exception:
             pass
     try:
@@ -9287,7 +9385,7 @@ def sub_auto_start():
     except (TypeError, ValueError):
         dur = 0.0
     if os.environ.get("VERCEL"):    # serverless: الـ thread بيتقتل بعد الرد، فنشتغل جوه نفس الطلب ونرد بالنتيجة
-        _as_worker(key, u, src, se, ep, str(b.get("lang", ""))[:20], dur)
+        _as_worker(key, u, src, se, ep, str(b.get("lang", ""))[:20], dur, (g.user, b))
         return jsonify(done=True, **(AS_RUN.get(key, {}).get("res") or {"ok": False, "reason": "error"}))
     with AS_LOCK:
         for k in [k for k, v in AS_RUN.items() if v.get("res") and time.time() - v["t"] > 600]:
@@ -9296,7 +9394,7 @@ def sub_auto_start():
         if not st or st.get("res") is not None:          # مفيش شغل شغّال (النتايج النهائية اتحفظت في الكاش فوق)
             AS_RUN[key] = {"t": time.time(), "res": None}
             threading.Thread(target=_as_worker, daemon=True,
-                             args=(key, u, src, se, ep, str(b.get("lang", ""))[:20], dur)).start()
+                             args=(key, u, src, se, ep, str(b.get("lang", ""))[:20], dur, (g.user, b))).start()
     return jsonify(done=False, job=key)
 
 
