@@ -8652,13 +8652,30 @@ def subx_get(tk, ext):
         shift = max(-600.0, min(600.0, float(p.get("shift") or 0)))
         scale = max(0.8, min(1.25, float(p.get("scale") or 1)))
         se, ep = str(p.get("s", "")), str(p.get("e", ""))
-        text, _ = build_sub(p["u"], int(se) if se.isdigit() else None, int(ep) if ep.isdigit() else None,
-                            "ar" in str(p.get("lang", "")).lower(), p.get("f", "srt"), shift, scale,
-                            p.get("ai") or None)
+        _args = (p["u"], int(se) if se.isdigit() else None, int(ep) if ep.isdigit() else None,
+                 "ar" in str(p.get("lang", "")).lower(), p.get("f", "srt"), shift, scale,
+                 p.get("ai") or None)
+        try:
+            text, _ = build_sub(*_args)
+        except (LookupError, zipfile.BadZipFile):
+            raise
+        except Exception:
+            ZIP_CACHE.pop(p["u"], None)
+            time.sleep(1.0)
+            text, _ = build_sub(*_args)          # محاولة تانية قبل ما نفشل
     except LookupError as ex:
         return Response(str(ex), status=404, mimetype="text/plain")
+    except zipfile.BadZipFile:
+        return Response("bad subtitle archive", status=404, mimetype="text/plain")
     except Exception as ex:
-        return Response("subtitle error: " + str(ex)[:120], status=502, mimetype="text/plain")
+        # بدل 502 الغامض: الحد اليومي/الحظر => 429 مع Retry-After، وأي فشل تاني => 404 (المشغّل يجرّب ترجمة تانية)
+        msg = str(ex)
+        low = msg.lower()
+        if "حد تحميلات" in msg or "subdl رفض" in low or "حد التحميل" in msg:
+            return Response("subdl quota: " + msg[:120], status=429, mimetype="text/plain",
+                            headers={"Retry-After": "3600"})
+        print("subx_get error:", msg[:200])
+        return Response("subtitle unavailable: " + msg[:120], status=404, mimetype="text/plain")
     ctype = "text/vtt" if p.get("f") == "vtt" else "application/x-subrip"
     return Response(text.encode("utf-8-sig"), content_type=ctype + "; charset=utf-8",
                     headers={"Cache-Control": "private, max-age=3600"})
