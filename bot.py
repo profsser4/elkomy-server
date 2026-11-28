@@ -673,7 +673,7 @@ def read_token(tok):
 
 _ADMIN_PREFIXES = ("/users", "/iptv/admin", "/activity", "/ru")
 _ADMIN_WRITE = ("/settings", "/imdbfix", "/providers", "/home/layout")
-_ADMIN_ANY = ("/home/dub-refresh", "/providers", "/providers/export", "/play/diag", "/play/reports")
+_ADMIN_ANY = ("/home/dub-refresh", "/providers", "/providers/export", "/play/diag", "/play/reports", "/subs/debug")
 # مسارات ستريميو بتغيّر إعداد مشترك للموقع كله (حساب + إضافات + مفاتيح مزوّدين): للأدمن بس
 _ADMIN_POST_EXACT = ("/stremio/login", "/stremio/sync", "/stremio/logout", "/stremio/addon")
 
@@ -8211,25 +8211,120 @@ def wsm_debug():
     return jsonify(rows=len(idx), dbg=_WSM["dbg"], sample=idx[:3])
 
 
-def extra_sources(typ, tid, s, e, lang):
-    """كل المصادر المجانية الإضافية بالتوازي، مدموجة بالتبادل (واحدة من كل مصدر)."""
-    from concurrent.futures import ThreadPoolExecutor
-    fns = [wsm_items, os3_items, podnapisi_items, yify_items] + ([wyzie_items] if WYZIE_KEY else [])
-    res = []
-
-    def run(f):
-        try:
-            return f(typ, tid, s, e, lang)
-        except Exception:
+def osorg_items(typ, tid, s, e, lang):
+    """OpenSubtitles.org (REST القديم): مجاني من غير مفتاح، فيه عربي كتير. الأكتر تحميلاً الأول."""
+    if str(lang).split(",")[0].lower() not in ("ar", "en") or typ not in ("movie", "tv") or not str(tid).isdigit():
+        return []
+    imdb = re.sub(r"\D", "", _imdb_of(typ, tid) or "")
+    if not imdb:
+        return []
+    lg = str(lang).split(",")[0].lower()
+    path = "imdbid-%s/sublanguageid-%s" % (imdb, "ara" if lg == "ar" else "eng")
+    if typ == "tv":
+        if not (str(s).isdigit() and str(e).isdigit()):
             return []
-    with ThreadPoolExecutor(max_workers=len(fns)) as ex:
-        res = list(ex.map(run, fns))
+        path = "episode-%s/imdbid-%s/season-%s/sublanguageid-%s" % (e, imdb, s, "ara" if lg == "ar" else "eng")
+    r = requests.get("https://rest.opensubtitles.org/search/" + path, timeout=15,
+                     headers={"X-User-Agent": "TemporaryUserAgent", "User-Agent": "TemporaryUserAgent"})
+    if r.status_code != 200:
+        return []
+    rows = [x for x in (r.json() or []) if isinstance(x, dict) and str(x.get("SubDownloadLink", "")).startswith("https://")
+            and str(x.get("SubFormat", "srt")).lower() in ("srt", "ass", "ssa", "vtt")]
+    rows.sort(key=lambda x: -int(str(x.get("SubDownloadsCnt") or 0) or 0))
+    return [{"u": _ext_u(x["SubDownloadLink"]),
+             "name": "OpenSubtitles.org \u00b7 " + str(x.get("MovieReleaseName") or x.get("SubFileName") or "Arabic")[:80],
+             "lang": lg.upper(), "author": "OpenSubtitles.org", "season": s or None, "episode": e or None,
+             "full": False} for x in rows[:12]]
+
+
+def addons_items(typ, tid, s, e, lang):
+    """أي إضافات ستريميو تانية للترجمة: حط روابطها (من غير /manifest.json) في SUB_ADDONS مفصولة بفاصلة."""
+    bases = [b.strip().rstrip("/") for b in os.environ.get("SUB_ADDONS", "").split(",") if b.strip().startswith("https://")]
+    lg = str(lang).split(",")[0].lower()
+    if not bases or lg not in ("ar", "en") or typ not in ("movie", "tv") or not str(tid).isdigit():
+        return []
+    imdb = _imdb_of(typ, tid)
+    if not imdb:
+        return []
+    kind = "series" if typ == "tv" else "movie"
+    vid = imdb + (":%s:%s" % (s, e) if kind == "series" and s and e else "")
+    want = ("ara", "ar", "arabic") if lg == "ar" else ("eng", "en", "english")
+    out = []
+    for b in bases:
+        try:
+            r = requests.get("%s/subtitles/%s/%s.json" % (b, kind, vid), timeout=12, headers=SUB_UA)
+            if r.status_code != 200:
+                continue
+            host = urlparse(b).netloc.split(":")[0]
+            for x in (r.json() or {}).get("subtitles") or []:
+                url = str(x.get("url") or "")
+                if str(x.get("lang", "")).lower() in want and url.startswith("https://"):
+                    out.append({"u": _ext_u(url), "name": "%s \u00b7 %s" % (host[:24], str(x.get("id") or len(out) + 1)[:40]),
+                                "lang": lg.upper(), "author": host, "season": s or None, "episode": e or None,
+                                "full": False})
+        except Exception:
+            continue
+    return out[:12]
+
+
+def _src_fns():
+    return [("wsm", wsm_items), ("os3", os3_items), ("osorg", osorg_items), ("podnapisi", podnapisi_items),
+            ("yify", yify_items), ("addons", addons_items)] + ([("wyzie", wyzie_items)] if WYZIE_KEY else [])
+
+
+SRC_ERR = {}
+
+
+def extra_sources(typ, tid, s, e, lang):
+    """كل المصادر المجانية الإضافية بالتوازي (مع مهلة عامة)، مدموجة بالتبادل (واحدة من كل مصدر)."""
+    from concurrent.futures import ThreadPoolExecutor, wait
+    fns = _src_fns()
+
+    def run(nf):
+        try:
+            r = nf[1](typ, tid, s, e, lang)
+            SRC_ERR[nf[0]] = ""
+            return r
+        except Exception as ex:
+            SRC_ERR[nf[0]] = str(ex)[:160]
+            print("sub source %s failed: %s" % (nf[0], str(ex)[:160]))
+            return []
+    ex = ThreadPoolExecutor(max_workers=len(fns))
+    futs = [ex.submit(run, f) for f in fns]
+    wait(futs, timeout=25)                      # مصدر بطيء ما يعطّلش الباقي (WSM أول مرة بيحمّل الفهرس)
+    ex.shutdown(wait=False)
+    res = [f.result() if f.done() else [] for f in futs]
+    for f, (nm, _) in zip(futs, fns):
+        if not f.done():
+            SRC_ERR[nm] = "timeout"
     out = []
     for i in range(max(len(r) for r in res) if res else 0):
         for r in res:
             if i < len(r):
                 out.append(r[i])
     return out
+
+
+@app.get("/subs/debug")
+def subs_debug():
+    """تشخيص: بيجرّب كل مصدر لوحده ويقولك عدده والوقت والخطأ. مثال: /subs/debug?type=movie&id=10198&lang=AR"""
+    typ, tid = request.args.get("type", "movie"), request.args.get("id", "")
+    s_, e_ = request.args.get("s", ""), request.args.get("e", "")
+    lang = re.sub(r"[^A-Za-z,]", "", request.args.get("lang", "AR")).upper() or "AR"
+    rep = {"tmdb_key": bool(TMDB_KEY), "subdl_key": bool(SUBDL_KEY), "wyzie_key": bool(WYZIE_KEY),
+           "subdl_blocked": time.time() < SUBDL_BLOCK["until"]}
+    try:
+        rep["imdb"] = _imdb_of(typ, tid) if str(tid).isdigit() else ""
+    except Exception as ex:
+        rep["imdb"] = "error: " + str(ex)[:100]
+    for nm, fn in _src_fns():
+        t0 = time.time()
+        try:
+            r = fn(typ, tid, s_, e_, lang)
+            rep[nm] = {"count": len(r), "ms": int((time.time() - t0) * 1000), "sample": [x["name"] for x in r[:2]]}
+        except Exception as ex:
+            rep[nm] = {"count": 0, "ms": int((time.time() - t0) * 1000), "error": str(ex)[:160]}
+    return jsonify(rep)
 
 
 def get_zip(u):
@@ -8597,7 +8692,7 @@ def subs():
         # أول نتيجة SubDL، وبعدها أحسن نتيجة OpenSubtitles (احتياطي لو SubDL فشل في التحميل)، وبعدين الباقي
         wsm_ = [x for x in extra if x.get("author") == "WatchSoMuch"]
         rest_ = [x for x in extra if x.get("author") != "WatchSoMuch"]
-        items = wsm_[:3] + items[:1] + rest_[:1] + items[1:] + wsm_[3:] + rest_[1:]
+        items = wsm_[:2] + rest_[:4] + items[:2] + wsm_[2:] + rest_[4:] + items[2:]   # المجاني الأول، SubDL (حد 50/يوم) بعدهم
         mode = mode if mode != "none" else "extra"
     if err and not items:
         return jsonify(error=err), 500
