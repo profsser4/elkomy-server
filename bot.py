@@ -5456,7 +5456,7 @@ def st_list():
     return jsonify(
         src=d.get("_src"), logged=bool(d.get("authKey")), email=d.get("email", ""), n=n,
         items=[{"id": a["id"], "name": a["name"], "stream": a["stream"],
-                "base": a.get("base", "")} for a in d["addons"]])
+                "base": a.get("base", ""), "solo": is_solo(a)} for a in d["addons"]])
 
 
 @app.post("/stremio/addons/<aid>/move")
@@ -5512,6 +5512,8 @@ def st_edit(aid):
                     name = man.get("name") or a["name"]
         if name:
             a["name"] = name
+        if "solo" in b:
+            a["solo"] = bool(b["solo"])      # إضافة معزولة: مش بتتدمج مع أي إضافة تانية
         st_save(d)
     return jsonify(ok=True)
 
@@ -5819,6 +5821,12 @@ def st_streams():
     all_keys = {k for k in all_keys if len(k) >= 8}   # مفتاح قصير كان بيطابق أي رابط ويشيل كل الإضافات
     low_keys = {k.lower() for k in all_keys}
     why = {}
+    # العمل مفتوح من قسم إضافة كتالوج بس (Streaming Catalogs / Asian-TV / ArabCinemeta...): مفيهاش streams،
+    # فمانحصرش التشغيل عليها، ونبحث في كل إضافات المصادر
+    _req = next((x for x in st_load()["addons"] if x.get("id") == aid_req), None) if aid_req else None
+    if aid_req and (_req is None or not _req.get("stream")):
+        aid_req = ""
+        mid_ok = False
 
     def usable(a):
         nm_ = a.get("name") or a.get("id")
