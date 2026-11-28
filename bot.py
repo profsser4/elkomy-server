@@ -7400,6 +7400,97 @@ def related():
         return jsonify(error=str(ex)), 500
 
 
+# ===== كاش مشترك لأحجام حلقات المسلسلات: أول عضو يحسب والباقي يقرأ جاهز =====
+SZFILE = os.path.join(DATA_DIR, "epsizes.json")
+_SZ = {"d": None, "dirty": False, "last": 0.0, "timer": None}
+_SZ_LOCK = threading.Lock()
+SZ_TTL_OK = 12 * 3600        # نسخة فورية موجودة: نفس النتيجة 12 ساعة
+SZ_TTL_NONE = 30 * 60        # مفيش نسخة فورية: نعيد الحساب بعد نص ساعة
+SZ_MAX = 20000
+
+
+def _sz_data():
+    if _SZ["d"] is None:
+        try:
+            _SZ["d"] = store_load(SZFILE)
+        except Exception:
+            _SZ["d"] = {}
+    return _SZ["d"]
+
+
+def _sz_flush():
+    with _SZ_LOCK:
+        _SZ["timer"] = None
+        if not _SZ["dirty"]:
+            return
+        _SZ["dirty"] = False
+        _SZ["last"] = time.time()
+        snap = dict(_sz_data())
+    try:
+        store_save(SZFILE, snap)
+    except Exception:
+        pass
+
+
+def _sz_mark_dirty():
+    # بنجمّع الكتابات: حفظ واحد كل 10 ثواني بالكتير (مهم لو Redis شغّال)
+    _SZ["dirty"] = True
+    if _SZ["timer"] is None:
+        wait = max(0.5, 10 - (time.time() - _SZ["last"]))
+        t = threading.Timer(wait, _sz_flush)
+        t.daemon = True
+        _SZ["timer"] = t
+        t.start()
+
+
+@app.get("/series/sizes")
+def series_sizes_get():
+    i, s = request.args.get("id", ""), request.args.get("s", "")
+    if not (re.fullmatch(r"\d{1,9}", i) and re.fullmatch(r"\d{1,3}", s)):
+        return jsonify(sizes={})
+    now, out = time.time(), {}
+    pre = f"{i}:{int(s)}:"
+    with _SZ_LOCK:
+        for k, v in _sz_data().items():
+            if not k.startswith(pre):
+                continue
+            ttl = SZ_TTL_NONE if v.get("n") else SZ_TTL_OK
+            if now - v.get("ts", 0) <= ttl:
+                out[k[len(pre):]] = {kk: v[kk] for kk in ("z", "q", "n") if kk in v}
+    return jsonify(sizes=out)
+
+
+@app.post("/series/sizes")
+def series_sizes_post():
+    b = request.get_json(silent=True) or {}
+    try:
+        i, s, e = int(b.get("id")), int(b.get("s")), int(b.get("e"))
+    except Exception:
+        return jsonify(error="بيانات غلط"), 400
+    if not (0 < i < 10 ** 9 and 0 <= s < 1000 and 0 <= e < 10000):
+        return jsonify(error="بيانات غلط"), 400
+    if b.get("n"):
+        rec = {"n": 1, "ts": time.time()}
+    else:
+        try:
+            z = int(b.get("z"))
+        except Exception:
+            return jsonify(error="بيانات غلط"), 400
+        q = str(b.get("q") or "")[:12]
+        if not (0 < z < 2 * 10 ** 12) or not re.fullmatch(r"[\w .+\-]{0,12}", q):
+            return jsonify(error="بيانات غلط"), 400
+        rec = {"z": z, "q": q, "ts": time.time()}
+    with _SZ_LOCK:
+        d = _sz_data()
+        d[f"{i}:{s}:{e}"] = rec
+        if len(d) > SZ_MAX:                      # نشيل الأقدم
+            for k, _ in sorted(d.items(), key=lambda kv: kv[1].get("ts", 0))[:len(d) - SZ_MAX + 500]:
+                d.pop(k, None)
+        _sz_mark_dirty()
+    return jsonify(ok=True)
+
+
+
 @app.get("/season")
 def season():
     i, n = request.args.get("id"), request.args.get("n")
