@@ -9335,7 +9335,18 @@ def subx_pack():
         return r
     d = r.get_json() or {}
     se, ep = getattr(g, "_sub_se", None) or (request.args.get("s", ""), request.args.get("e", ""))
-    items = _rank_subs(d.get("items") or [], request.args.get("fname", ""))[:8]
+    # YIFY أسماءها شبه اسم الملف فكانت بتاخد كل الـ8 خانات وبتخبّي باقي المصادر.
+    # دلوقتي: نرتّب جوه كل مصدر، وبعدين ناخد بالتبادل واحدة من كل مصدر (لحد 14 ترجمة).
+    ranked = _rank_subs(d.get("items") or [], request.args.get("fname", ""))
+    by_src = {}
+    for x in ranked:
+        by_src.setdefault(x.get("author") or "?", []).append(x)
+    groups = sorted(by_src.values(), key=lambda g_: -(g_[0].get("_sc") or 0))
+    items = []
+    for i in range(max((len(g_) for g_ in groups), default=0)):
+        for g_ in groups:
+            if i < len(g_) and len(items) < 14:
+                items.append(g_[i])
     out = [{"n": x["name"], "a": x.get("author", ""), "u": x["u"], "l": x.get("lang", ""), "f": bool(x.get("full")),
             "url": _subx_url(x["u"], se, ep, x.get("lang") or "AR")} for x in items]
     return jsonify(items=out, mode=d.get("mode", ""))
