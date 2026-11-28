@@ -5581,6 +5581,14 @@ DEB_KEYS = ("realdebrid", "alldebrid", "premiumize", "debridlink", "torbox",
             "putio", "offcc", "orion", "debridoptions")
 
 
+SOLO_NAMES = ("aradeb",)   # إضافات شغالة لوحدها: مش بتتجمّع مع باقي الإضافات
+
+
+def is_solo(a):
+    """Aradeb (أو أي إضافة فيها "solo": true) معزولة تماماً عن باقي الإضافات"""
+    return bool(a.get("solo")) or any(n in str(a.get("name", "")).lower() for n in SOLO_NAMES)
+
+
 def st_plain_base(base):
     """بيشيل مفتاح الدابريد من رابط إضافة زي Torrentio، فترجّع magnets بدل روابط"""
     u = urlparse(base)
@@ -5813,6 +5821,8 @@ def st_streams():
     def usable(a):
         if aid_req and a.get("id") != aid_req:
             return False                 # العمل من قسم إضافة معيّنة: مانجيبش نتايج من إضافات تانية
+        if is_solo(a) and a.get("id") != aid_req:
+            return False                 # Aradeb لوحدها: مش بتدخل في البحث المجمّع
         if not a.get("stream"):
             return False
         if a.get("types") and typ not in a["types"]:
@@ -6557,7 +6567,7 @@ def dub_hit(a, imdb):
 
 def _dub_scan():
     d = st_load()
-    addons = [a for a in d["addons"] if a.get("stream")
+    addons = [a for a in d["addons"] if a.get("stream") and not is_solo(a)
               and (not a.get("types") or "movie" in a["types"])
               and (not a.get("prefixes") or any(str(p).startswith("tt") for p in a["prefixes"]))]
     items = []
