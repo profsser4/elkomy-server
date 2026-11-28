@@ -8268,8 +8268,10 @@ def addons_items(typ, tid, s, e, lang):
 
 
 def _src_fns():
+    # YIFY بيرجّع 403 عند تحميل الملفات من سيرفرك (محجوب): متقفّل إلا لو ضفت YIFY_ON=1 (مع SUB_PROXY مثلاً)
     return [("wsm", wsm_items), ("os3", os3_items), ("osorg", osorg_items), ("podnapisi", podnapisi_items),
-            ("yify", yify_items), ("addons", addons_items)] + ([("wyzie", wyzie_items)] if WYZIE_KEY else [])
+            ("addons", addons_items)] + ([("yify", yify_items)] if os.environ.get("YIFY_ON") == "1" else []) \
+        + ([("wyzie", wyzie_items)] if WYZIE_KEY else [])
 
 
 SRC_ERR = {}
