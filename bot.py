@@ -682,6 +682,8 @@ def read_token(tok):
 
 
 _ADMIN_PREFIXES = ("/users", "/iptv/admin", "/activity", "/ru")
+# العضو اللي لسه ما كتبش التليفون والإيميل ما يقدرش يستخدم غير المسارات دي
+_CONTACT_OK = ("/me", "/me/contact", "/me/msg", "/me/msgs", "/me/password")
 _ADMIN_WRITE = ("/settings", "/imdbfix", "/providers", "/home/layout")
 _ADMIN_ANY = ("/home/dub-refresh", "/providers", "/providers/export", "/play/diag", "/play/reports", "/subs/debug")
 # مسارات ستريميو بتغيّر إعداد مشترك للموقع كله (حساب + إضافات + مفاتيح مزوّدين): للأدمن بس
@@ -731,6 +733,8 @@ def guard():
             touch_seen(g.user, _sid)
         except Exception:
             pass
+    if g.role != "admin" and _rec is not None and not (_rec.get("em") and _rec.get("ph")) and request.path not in _CONTACT_OK:
+        return jsonify(error="لازم تكمّل بياناتك (رقم التليفون والإيميل) الأول.", need_contact=True), 403
     if g.role != "admin" and needs_admin(request.path, request.method):
         return jsonify(error="للأدمن بس"), 403
     if g.role != "admin" and request.method == "POST" and request.path in ("/play/start", "/play/hls", "/play/ext", "/generate", "/stremio/resolve", "/tb/stream", "/sub/auto", "/sub/ai"):
@@ -1942,7 +1946,7 @@ def users_list():
         pl = plan_of(v)
         items.append({"name": n, "c": v.get("c", 0), "lock": lock_of(n)[0],
                       "em": v.get("em", ""), "ev": bool(v.get("ev")), "ph": v.get("ph", ""), "nm": v.get("nm", ""),
-                      "src": v.get("src", ""),
+                      "src": v.get("src", ""), "subs": (v.get("subs") or [])[-8:],
                       "msg": v.get("nodl_msg", ""),
                       "wp": v.get("wp", ""), "dp": v.get("dp", ""), "ad": bool(v.get("ad")),
                       "plan": pl["state"], "until": pl["until"], "left": pl["left"],
@@ -2118,9 +2122,149 @@ def users_plan(name):
                 rec["plan"] = "premium"
                 rec["until"] = int(base + span)
         rec["plan_at"] = int(now)
+        if plan == "premium":
+            sub_log(rec, "admin", days + months * 30, rec.get("until") or 0)
+        else:
+            sub_log(rec, "admin", -1, 0)
         users_save(us)
         pl = plan_of(rec)
-    return jsonify(ok=True, plan=pl["state"], until=pl["until"], left=pl["left"])
+    mailed = notify_premium(name, rec, "admin", days + months * 30, rec.get("until") or 0) if plan == "premium" else False
+    return jsonify(ok=True, plan=pl["state"], until=pl["until"], left=pl["left"], mailed=mailed)
+
+
+# ----------------- سجل الاشتراكات + إيميلات التفعيل والتنبيه -----------------
+def dur_ar(days):
+    days = int(days or 0)
+    if days <= 0:
+        return "بدون مدة (دائم)"
+    if days >= 30 and days % 30 == 0:
+        return "%d شهر" % (days // 30)
+    return "%d يوم" % days
+
+
+def date_ar(ts):
+    return time.strftime("%Y-%m-%d", time.gmtime(float(ts) + 2 * 3600))
+
+
+def code_mask(code):
+    code = str(code or "")
+    return ("TF-••••-••••-" + code[-4:]) if len(code) >= 4 else ""
+
+
+def sub_log(rec, how, days, until, code=""):
+    """سجل بكل تفعيل: how = code (كود) | admin (الأدمن)، days = -1 يعني إلغاء الاشتراك"""
+    h = rec.get("subs") if isinstance(rec.get("subs"), list) else []
+    e = {"t": int(time.time()), "how": how, "d": int(days or 0), "u": int(until or 0)}
+    if code:
+        e["c"] = code
+    h.append(e)
+    rec["subs"] = h[-20:]
+
+
+def _mail_card(title, big, rows, foot):
+    tr = "".join('<tr><td style="padding:6px 0;color:#9fb0d3;font-size:14px">%s</td>'
+                 '<td style="padding:6px 0;text-align:left;color:#e5ecff;font-size:14px">%s</td></tr>' % (k, v) for k, v in rows)
+    return ('<div dir="rtl" style="font-family:Tahoma,Arial,sans-serif;background:#0f172a;padding:32px">'
+            '<div style="max-width:440px;margin:auto;background:#111c33;border-radius:16px;padding:28px;color:#e5ecff">'
+            '<h2 style="margin:0 0 6px;color:#38bdf8;text-align:center">TorFlix</h2>'
+            '<p style="color:#e5ecff;margin:0 0 14px;text-align:center;font-size:17px">%s</p>'
+            '<div style="font-size:30px;font-weight:bold;text-align:center;background:#0b1224;border-radius:12px;padding:14px;margin-bottom:14px">%s</div>'
+            '<table style="width:100%%;border-collapse:collapse">%s</table>'
+            '<p style="color:#9fb0d3;font-size:13px;margin:18px 0 0;line-height:1.7;text-align:center">%s</p>'
+            '</div></div>') % (title, big, tr, foot)
+
+
+def notify_premium(name, rec, how, days, until, code=""):
+    """إيميل «تم تفعيل اشتراكك المميز». بيرجع True لو اتبعت، وفشله ما بيأثّرش على التفعيل."""
+    em = rec.get("em")
+    if not em or not mail_on():
+        return False
+    via = ("كود تفعيل" + (" (%s)" % code_mask(code) if code else "")) if how == "code" else "تفعيل من الأدمن"
+    end = date_ar(until) if until else "بدون مدة"
+    rows = [("الحساب", name), ("طريقة التفعيل", via), ("مدة الاشتراك", dur_ar(days)), ("ينتهي في", end)]
+    foot = "استمتع بالمشاهدة والتحميل. لو ما طلبتش التفعيل ده كلّمنا."
+    text = ("تم تفعيل اشتراكك المميز على TorFlix\n\nالحساب: %s\nطريقة التفعيل: %s\nمدة الاشتراك: %s\nينتهي في: %s\n\n%s"
+            % (name, via, dur_ar(days), end, foot))
+    try:
+        send_mail(em, "تم تفعيل اشتراكك المميز (%s) — TorFlix" % dur_ar(days), text,
+                  _mail_card("تم تفعيل اشتراكك المميز 🎉", dur_ar(days), rows, foot))
+        return True
+    except Exception:
+        return False
+
+
+def _expiry_run():
+    """تنبيه قبل انتهاء الاشتراك بـ 3 أيام + إشعار انتهاء (مرة لكل مدة). بيتنادى من /cron/ru كل 6 ساعات."""
+    if not mail_on():
+        return {"mail": False}
+    now = time.time()
+    todo = []
+    with USERS_LOCK:
+        us = users_load()
+        for n, r in us.items():
+            if not isinstance(r, dict) or not r.get("em"):
+                continue
+            pl = plan_of(r, now)
+            u = int(pl["until"] or 0)
+            if not u:
+                continue
+            if pl["state"] == "premium" and u - now <= 3 * 86400 and r.get("rem") != u:
+                todo.append((n, "soon", u, r["em"]))
+            elif pl["state"] == "expired" and now - u <= 3 * 86400 and r.get("exn") != u:
+                todo.append((n, "end", u, r["em"]))
+    done = []
+    renew = "للتجديد اكتب كود جديد من «🎟 عندي كود بريميم» أو كلّم الأدمن."
+    for n, kind, u, em in todo[:40]:
+        try:
+            if kind == "soon":
+                left = max(1, int((u - now + 86399) // 86400))
+                send_mail(em, "اشتراكك المميز هيخلص بعد %d يوم — TorFlix" % left,
+                          "اشتراكك المميز على TorFlix ينتهي في %s (باقي %d يوم).\n%s" % (date_ar(u), left, renew),
+                          _mail_card("اشتراكك المميز قرّب يخلص ⏳", "باقي %d يوم" % left,
+                                     [("الحساب", n), ("ينتهي في", date_ar(u))], renew))
+            else:
+                send_mail(em, "انتهى اشتراكك المميز — TorFlix",
+                          "انتهى اشتراكك المميز على TorFlix في %s.\n%s" % (date_ar(u), renew),
+                          _mail_card("انتهى اشتراكك المميز", "انتهى", [("الحساب", n), ("انتهى في", date_ar(u))], renew))
+            done.append((n, kind, u))
+        except Exception:
+            pass
+        time.sleep(0.6)
+    if done:
+        with USERS_LOCK:
+            us = users_load()
+            for n, kind, u in done:
+                if n in us:
+                    us[n]["rem" if kind == "soon" else "exn"] = u
+            users_save(us)
+    return {"mail": True, "sent": len(done), "pending": max(0, len(todo) - 40)}
+
+
+def _cron_ok():
+    want = os.environ.get("CRON_KEY", "") or os.environ.get("CRON_SECRET", "")
+    got = request.args.get("key", "") or request.headers.get("X-Cron-Key", "")
+    au = request.headers.get("Authorization", "")
+    if not got and au.startswith("Bearer "):
+        got = au[7:]
+    return bool(want) and hmac.compare_digest(got.encode(), want.encode())
+
+
+@app.route("/cron/expiry", methods=["GET", "POST"])
+def cron_expiry():
+    if not _cron_ok():
+        return jsonify(error="forbidden"), 403
+    return jsonify(ok=True, **_expiry_run())
+
+
+@app.get("/me/subs")
+def me_subs():
+    """سجل اشتراكات العضو (الأكواد متقنّعة)"""
+    if g.role == "admin":
+        return jsonify(items=[])
+    rec = users_load().get(g.user) or {}
+    out = [{"t": e.get("t", 0), "how": e.get("how", ""), "d": e.get("d", 0), "u": e.get("u", 0), "c": code_mask(e.get("c", ""))}
+           for e in (rec.get("subs") or [])[-10:]]
+    return jsonify(items=list(reversed(out)))
 
 
 # ----------------- أكواد البريميم: الأدمن يعمل كود بمدة، والعضو يكتبه فيتحوّل بريميم -----------------
@@ -2236,6 +2380,7 @@ def me_redeem():
                 base = cur["until"] if (cur["state"] == "premium" and cur["until"]) else now
                 rec["plan"], rec["until"] = "premium", int(base + days * 86400)
             rec["plan_at"] = int(now)
+            sub_log(rec, "code", days, rec.get("until") or 0, code)
             c["used"] = {"u": g.user, "t": int(now)}
             cs[code] = c
             store_save(CODES_FILE, cs)
@@ -2247,7 +2392,8 @@ def me_redeem():
                 store_save(CODES_FILE, cs)
                 return jsonify(error="حصلت مشكلة، جرّب تاني"), 500
             pl = plan_of(rec)
-    return jsonify(ok=True, days=days, plan={"state": pl["state"], "until": pl["until"], "left": pl["left"]})
+    mailed = notify_premium(g.user, rec, "code", days, pl["until"], code)
+    return jsonify(ok=True, days=days, mailed=mailed, plan={"state": pl["state"], "until": pl["until"], "left": pl["left"]})
 
 
 @app.get("/users/export")
@@ -13265,6 +13411,11 @@ def cron_ru():
         out["sent"] = _ru_watch_run()
     except Exception as e:
         out["watch_err"] = str(e)[:120]
+    try:
+        if not rl_hit("expiry-run", 1, 21600):
+            out["expiry"] = _expiry_run()
+    except Exception as e:
+        out["expiry_err"] = str(e)[:120]
     return jsonify(ok=True, **out)
 
 
