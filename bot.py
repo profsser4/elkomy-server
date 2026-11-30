@@ -486,6 +486,7 @@ SESS_ACTIVE = 180      # ثواني: الجهاز اللي اتحرك في آخ�
 MAX_STRIKES = 3
 DTYPES = ("tv", "app", "web")
 DEF_LIM = {"tv": 1, "app": 1, "web": 1}
+DEF_TOT = 1            # إجمالي الأجهزة المسموحة لكل حساب (الأدمن بس هو اللي يرفعه لعضو معيّن)
 TYPE_AR = {"tv": "شاشة", "app": "موبايل/تطبيق", "web": "متصفح"}
 SUSP_MSG = "⛔ حسابك اتوقف لأنه اتفتح على أجهزة أكتر من المسموح 3 مرات. كلّم الأدمن عشان يشغّله."
 SEEN = {}
@@ -506,6 +507,15 @@ def lim_of(rec):
             out[t] = max(0, min(5, int(l.get(t, DEF_LIM[t]))))
         except (TypeError, ValueError):
             out[t] = DEF_LIM[t]
+    try:
+        if "tot" in l:
+            out["tot"] = max(1, min(10, int(l["tot"])))
+        elif l:        # عضو اتضبط له عدد أجهزة قبل كده: يفضل زي ما هو
+            out["tot"] = max(1, min(10, sum(out[t] for t in DTYPES)))
+        else:
+            out["tot"] = DEF_TOT
+    except (TypeError, ValueError):
+        out["tot"] = DEF_TOT
     return out
 
 
@@ -795,15 +805,25 @@ def _login_user(u, rec, d, ip):
             sid = cur["sid"]
         else:
             same = sorted(((k, v) for k, v in ss.items() if v.get("ty") == ty), key=lambda kv: kv[1].get("ls", 0))
-            over = len(same) - lim[ty] + 1
-            for k, v in same:                                # الخاملين (مش شغّالين) بيتشالوا من غير تحذير
-                if over <= 0:
-                    break
-                if now - float(v.get("ls", 0) or 0) >= SESS_ACTIVE:
+            tot = lim["tot"]
+
+            def _idle(pool, over):                           # الخاملين (مش شغّالين) بيتشالوا من غير تحذير
+                for k, v in pool:
+                    if over <= 0:
+                        break
+                    if k in ss and now - float(v.get("ls", 0) or 0) >= SESS_ACTIVE:
+                        ss.pop(k)
+                        over -= 1
+                return over
+
+            over = _idle(same, len(same) - lim[ty] + 1)
+            allp = sorted(ss.items(), key=lambda kv: kv[1].get("ls", 0))
+            over_t = _idle(allp, len(allp) - tot + 1)
+            if over > 0 or over_t > 0:                       # لسه فيه أجهزة شغّالة فعلاً زيادة عن المسموح = تجاوز
+                for k, v in [(k, v) for k, v in same if k in ss][:max(over, 0)]:
                     ss.pop(k)
-                    over -= 1
-            if over > 0:                                     # لسه فيه أجهزة شغّالة فعلاً من نفس النوع = تجاوز
-                for k, v in [(k, v) for k, v in same if k in ss][:over]:
+                rest = sorted(ss.items(), key=lambda kv: kv[1].get("ls", 0))
+                for k, v in rest[:max(0, len(rest) - tot + 1)]:
                     ss.pop(k)
                 strikes += 1
                 rec["st"], rec["sa"] = strikes, int(now)
@@ -813,8 +833,8 @@ def _login_user(u, rec, d, ip):
                     us[u] = rec
                     users_save(us)
                     return jsonify(ok=False, suspended=True, title="الحساب موقوف", error=SUSP_MSG), 423
-                warn = (f"⚠️ تحذير {strikes} من {MAX_STRIKES}: الحساب اتفتح على أكتر من {TYPE_AR[ty]} "
-                        f"(المسموح {lim[ty]}) فاتقفل الأقدم. لو اتكرر الحساب هيتوقف.")
+                warn = (f"⚠️ تحذير {strikes} من {MAX_STRIKES}: حسابك مسموح له بـ {tot} جهاز بس، "
+                        f"فاتقفل الجهاز الأقدم. لو اتكرر الحساب هيتوقف.")
             sid = uuid.uuid4().hex[:12]
             ss[dv] = {"sid": sid, "ty": ty, "ls": int(now), "lg": int(now)}
             note_open(ss[dv], now, meta)
@@ -965,7 +985,10 @@ def find_by_phone(us, ph, skip=""):
     return ""
 
 
-def _apply_contact(us, name, rec, d, allow_clear=False):
+CONTACT_LOCK_MSG = "بياناتك متسجّلة ومبتتغيّرش من عندك. لو محتاج تعدّل حاجة ابعت للأدمن."
+
+
+def _apply_contact(us, name, rec, d, allow_clear=False, lock=False):
     """بيحدّث الإيميل/التليفون/الاسم في rec من d (الحقول الغايبة ما بتتغيرش). بيرجع نص الخطأ أو ''."""
     if "email" in d:
         raw = str(d.get("email") or "").strip()
@@ -973,6 +996,8 @@ def _apply_contact(us, name, rec, d, allow_clear=False):
             em = norm_email(raw)
             if not em:
                 return "الإيميل مش مكتوب صح"
+            if lock and rec.get("em") and em != rec.get("em"):
+                return CONTACT_LOCK_MSG
             if em != rec.get("em"):
                 if email_taken(us, em, name):
                     return "الإيميل ده مسجّل لحساب تاني"
@@ -986,6 +1011,8 @@ def _apply_contact(us, name, rec, d, allow_clear=False):
             ph = norm_phone(raw)
             if not ph:
                 return "رقم التليفون مش صحيح (مثال: 01012345678)"
+            if lock and rec.get("ph") and ph != rec.get("ph"):
+                return CONTACT_LOCK_MSG
             if ph != rec.get("ph"):
                 if find_by_phone(us, ph, name):
                     return "الرقم ده مسجّل لحساب تاني"
@@ -995,6 +1022,8 @@ def _apply_contact(us, name, rec, d, allow_clear=False):
     if "name" in d:
         nm = norm_name(d.get("name"))
         if nm:
+            if lock and rec.get("nm") and nm != rec.get("nm"):
+                return CONTACT_LOCK_MSG
             rec["nm"] = nm
         elif allow_clear:
             rec.pop("nm", None)
@@ -1724,6 +1753,11 @@ def me():
         _r = users_load().get(g.user) or {}
         out["contact"] = {"em": _r.get("em", ""), "ev": bool(_r.get("ev")), "ph": _r.get("ph", ""), "nm": _r.get("nm", "")}
         out["need_contact"] = not (_r.get("em") and _r.get("ph"))
+        out["pf"] = _r.get("pf") if isinstance(_r.get("pf"), dict) else {}
+        try:
+            out["msgs_new"] = msgs_new_for(g.user)
+        except Exception:
+            out["msgs_new"] = 0
     return jsonify(out)
 
 
@@ -1740,13 +1774,149 @@ def me_contact():
         rec = us.get(g.user)
         if not rec:
             return jsonify(error="المستخدم مش موجود"), 404
-        err = _apply_contact(us, g.user, rec, d)
+        err = _apply_contact(us, g.user, rec, d, lock=True)
         if err:
             return jsonify(error=err), 400
         us[g.user] = rec
         users_save(us)
     return jsonify(ok=True, need_contact=not (rec.get("em") and rec.get("ph")),
                    contact={"em": rec.get("em", ""), "ev": bool(rec.get("ev")), "ph": rec.get("ph", ""), "nm": rec.get("nm", "")})
+
+
+PF_Q = ("auto", "high", "low", "4K", "1080p", "720p", "480p")
+PF_GB = (0, 2, 5, 10, 20, 40)
+
+
+def clean_pf(d):
+    """إعدادات العضو الشخصية (جودة / استبعاد نسخ / حجم / دبلجة) — بنقبل مفاتيح معروفة بس وبقيم صالحة"""
+    d = d if isinstance(d, dict) else {}
+    out = {"q": str(d.get("q", "auto")) if str(d.get("q", "auto")) in PF_Q else "auto"}
+    for k in ("nocam", "no4k", "nohevc", "dub"):
+        if k in d:
+            out[k] = bool(d.get(k))
+    try:
+        gb = int(d.get("maxgb", 0))
+    except (TypeError, ValueError):
+        gb = 0
+    out["maxgb"] = gb if gb in PF_GB else 0
+    return out
+
+
+@app.post("/me/prefs")
+def me_prefs():
+    if g.role == "admin":
+        return jsonify(error="إعدادات الأدمن بتتحفظ على الجهاز"), 400
+    if rl_hit("pf:" + g.user, 60, 3600):
+        return jsonify(error="محاولات كتير. جرّب بعد شوية."), 429
+    pf = clean_pf(request.get_json(silent=True))
+    with USERS_LOCK:
+        us = users_load()
+        rec = us.get(g.user)
+        if not rec:
+            return jsonify(error="المستخدم مش موجود"), 404
+        rec["pf"] = pf
+        us[g.user] = rec
+        users_save(us)
+    return jsonify(ok=True, pf=pf)
+
+
+# ----------------- رسائل الأعضاء للأدمن (صندوق وارد بسيط + ردود) -----------------
+MSG_FILE = os.path.join(DATA_DIR, "inbox.json")
+MSG_LOCK = threading.Lock()
+
+
+def msgs_load():
+    try:
+        d = store_load(MSG_FILE)
+        return d if isinstance(d, list) else []
+    except Exception:
+        return []
+
+
+def msgs_save(lst):
+    store_save(MSG_FILE, lst[-400:])
+
+
+def msgs_new_for(user):
+    return sum(1 for m in msgs_load() if m.get("u") == user and m.get("rep") and not m.get("seen"))
+
+
+@app.post("/me/msg")
+def me_msg():
+    if g.role == "admin":
+        return jsonify(error="ده للأعضاء بس"), 400
+    text = str((request.get_json(silent=True) or {}).get("text") or "").strip()[:600]
+    if len(text) < 2:
+        return jsonify(error="اكتب رسالتك الأول"), 400
+    if rl_hit("msg:" + g.user, 10, 3600):
+        return jsonify(error="رسايل كتير. استنى شوية."), 429
+    with MSG_LOCK:
+        lst = msgs_load()
+        lst.append({"id": "m" + secrets.token_hex(5), "u": g.user, "t": int(time.time()), "text": text,
+                    "read": False, "rep": "", "rt": 0, "seen": True})
+        msgs_save(lst)
+    return jsonify(ok=True)
+
+
+@app.get("/me/msgs")
+def me_msgs():
+    if g.role == "admin":
+        return jsonify(items=[])
+    with MSG_LOCK:
+        lst = msgs_load()
+        mine = [m for m in lst if m.get("u") == g.user][-30:]
+        if any(m.get("rep") and not m.get("seen") for m in mine):
+            for m in mine:
+                if m.get("rep"):
+                    m["seen"] = True
+            msgs_save(lst)
+    return jsonify(items=[{"id": m["id"], "t": m.get("t", 0), "text": m.get("text", ""),
+                           "rep": m.get("rep", ""), "rt": m.get("rt", 0)} for m in mine])
+
+
+@app.get("/users/inbox")
+def inbox_list():
+    lst = msgs_load()
+    us = users_load()
+    items = []
+    for m in reversed(lst[-150:]):
+        r = us.get(m.get("u")) or {}
+        items.append({"id": m.get("id"), "u": m.get("u"), "t": m.get("t", 0), "text": m.get("text", ""),
+                      "read": bool(m.get("read")), "rep": m.get("rep", ""), "rt": m.get("rt", 0),
+                      "ph": r.get("ph", ""), "nm": r.get("nm", "")})
+    return jsonify(items=items, unread=sum(1 for m in lst if not m.get("read")))
+
+
+def _inbox_edit(mid, fn):
+    with MSG_LOCK:
+        lst = msgs_load()
+        for m in lst:
+            if m.get("id") == mid:
+                fn(m, lst)
+                msgs_save(lst)
+                return jsonify(ok=True)
+    return jsonify(error="الرسالة مش موجودة"), 404
+
+
+@app.post("/users/inbox/<mid>/reply")
+def inbox_reply(mid):
+    text = str((request.get_json(silent=True) or {}).get("text") or "").strip()[:600]
+    if not text:
+        return jsonify(error="اكتب الرد"), 400
+
+    def f(m, lst):
+        m["rep"], m["rt"], m["read"], m["seen"] = text, int(time.time()), True, False
+    return _inbox_edit(mid, f)
+
+
+@app.post("/users/inbox/<mid>/read")
+def inbox_read(mid):
+    return _inbox_edit(mid, lambda m, lst: m.update(read=True))
+
+
+@app.post("/users/inbox/<mid>/del")
+def inbox_del(mid):
+    return _inbox_edit(mid, lambda m, lst: lst.remove(m))
 
 
 def _ad_provider():
@@ -1815,6 +1985,10 @@ def users_limits(name):
                 lim[t] = max(0, min(5, int(d.get(t, DEF_LIM[t]))))
             except (TypeError, ValueError):
                 lim[t] = DEF_LIM[t]
+        try:
+            lim["tot"] = max(1, min(10, int(d.get("tot", DEF_TOT))))
+        except (TypeError, ValueError):
+            lim["tot"] = DEF_TOT
         r["lim"] = lim
         users_save(us)
     return jsonify(ok=True, lim=lim)
