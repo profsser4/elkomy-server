@@ -705,7 +705,7 @@ def needs_admin(path, method):
 
 @app.before_request
 def guard():
-    open_paths = ("/", "/auth", "/ud/beacon")
+    open_paths = ("/", "/auth", "/ud/beacon", "/appver")
     if request.method == "OPTIONS" or request.path in open_paths or request.path.startswith(("/subx/", "/auth/", "/px/", "/cron/", "/subs/diag")):
         return None
     who, why, _rec, _sid = read_token_ex(request.headers.get("X-Token", ""))
@@ -1323,7 +1323,7 @@ def me_password():
 #   dl:    "same" (التحميل من نفس مزوّد المشاهدة) أو id/نوع مزوّد تاني للتحميل بس
 #   strict: لو true مفيش رجوع لمزوّد تاني لو المختار فشل
 # وكل مستخدم ممكن يكون ليه wp (مشاهدة) و dp (تحميل) خاصين في users.json.
-SET_DEF = {"watch": "alldebrid", "dl": "same", "strict": False, "reg": True, "asrc": "stremio"}   # asrc: مصدر الإضافات stremio | nuvio
+SET_DEF = {"watch": "alldebrid", "dl": "same", "strict": False, "reg": True, "asrc": "stremio", "minv": 0}   # asrc: مصدر الإضافات stremio | nuvio
 
 
 def settings_load():
@@ -1339,6 +1339,10 @@ def settings_load():
     out["strict"] = bool(d.get("strict"))
     out["reg"] = bool(d.get("reg", True))
     out["asrc"] = d.get("asrc") if d.get("asrc") in ("stremio", "nuvio") else "stremio"
+    try:
+        out["minv"] = max(0, int(d.get("minv") or 0))     # أقل نسخة تطبيق أندرويد مسموحة (تحديث إجباري)
+    except (TypeError, ValueError):
+        out["minv"] = 0
     return out
 
 
@@ -1658,6 +1662,12 @@ def imdbfix_set():
     return jsonify(ok=True)
 
 
+@app.get("/appver")
+def appver():
+    """أقل نسخة تطبيق مسموحة. التطبيق الأقدم منها بيتقفل لحد ما يتحدّث."""
+    return jsonify(min=settings_load().get("minv", 0))
+
+
 @app.get("/settings")
 def settings_get():
     ps = [{"id": p["id"], "name": p["name"], "type": p["type"]}
@@ -1679,6 +1689,11 @@ def settings_set():
         cur["strict"] = bool(d["strict"])
     if "reg" in d:
         cur["reg"] = bool(d["reg"])
+    if "minv" in d:
+        try:
+            cur["minv"] = max(0, min(10 ** 7, int(d["minv"] or 0)))
+        except (TypeError, ValueError):
+            return jsonify(error="رقم النسخة لازم يكون رقم"), 400
     if "asrc" in d:
         if d["asrc"] not in ("stremio", "nuvio"):
             return jsonify(error="مصدر غلط"), 400
