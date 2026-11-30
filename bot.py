@@ -930,6 +930,77 @@ def norm_email(x):
     return e if len(e) <= 254 and EMAIL_RX.fullmatch(e) else ""
 
 
+def norm_phone(x):
+    """رقم تليفون موحّد: مصري (01012345678) أو دولي (+... / 00...). بيرجع '' لو مش صالح."""
+    s = str(x or "").strip().translate(str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"))
+    if s.startswith("00"):
+        s = "+" + s[2:]
+    digits = re.sub(r"\D", "", s)
+    if s.startswith("+"):
+        ok = re.fullmatch(r"201[0125]\d{8}", digits) if digits.startswith("20") else (8 <= len(digits) <= 15)
+        return "+" + digits if ok else ""
+    if re.fullmatch(r"01[0125]\d{8}", digits):
+        return "+2" + digits
+    if re.fullmatch(r"1[0125]\d{8}", digits):
+        return "+20" + digits
+    return ""
+
+
+def norm_name(x):
+    return re.sub(r"\s+", " ", str(x or "")).strip()[:40]
+
+
+def email_taken(us, em, skip=""):
+    """اسم أي عضو (غيرك) مسجّل بنفس الإيميل (موثّق أو لأ)"""
+    for n, r in us.items():
+        if n != skip and isinstance(r, dict) and r.get("em") == em:
+            return n
+    return ""
+
+
+def find_by_phone(us, ph, skip=""):
+    for n, r in us.items():
+        if n != skip and isinstance(r, dict) and r.get("ph") == ph:
+            return n
+    return ""
+
+
+def _apply_contact(us, name, rec, d, allow_clear=False):
+    """بيحدّث الإيميل/التليفون/الاسم في rec من d (الحقول الغايبة ما بتتغيرش). بيرجع نص الخطأ أو ''."""
+    if "email" in d:
+        raw = str(d.get("email") or "").strip()
+        if raw:
+            em = norm_email(raw)
+            if not em:
+                return "الإيميل مش مكتوب صح"
+            if em != rec.get("em"):
+                if email_taken(us, em, name):
+                    return "الإيميل ده مسجّل لحساب تاني"
+                rec["em"], rec["ev"] = em, False          # أي إيميل جديد بيبقى غير موثّق
+        elif allow_clear:
+            rec.pop("em", None)
+            rec.pop("ev", None)
+    if "phone" in d:
+        raw = str(d.get("phone") or "").strip()
+        if raw:
+            ph = norm_phone(raw)
+            if not ph:
+                return "رقم التليفون مش صحيح (مثال: 01012345678)"
+            if ph != rec.get("ph"):
+                if find_by_phone(us, ph, name):
+                    return "الرقم ده مسجّل لحساب تاني"
+                rec["ph"] = ph
+        elif allow_clear:
+            rec.pop("ph", None)
+    if "name" in d:
+        nm = norm_name(d.get("name"))
+        if nm:
+            rec["nm"] = nm
+        elif allow_clear:
+            rec.pop("nm", None)
+    return ""
+
+
 def find_by_email(us, em):
     """اسم العضو اللي إيميله موثّق = em (الإيميل الغير موثّق ما يتحسبش)"""
     em = str(em or "").strip().lower()
@@ -1022,7 +1093,7 @@ def gen_username(us, em):
     return "u" + secrets.token_hex(7)
 
 
-def new_member(h, em="", ev=False, rp=False):
+def new_member(h, em="", ev=False, rp=False, ph="", nm=""):
     """العضو الجديد مجاني (تصفح بس) لحد ما الأدمن يفعّل له باقة مميزة"""
     now = int(time.time())
     r = {"h": h, "c": now, "plan": "free", "plan_at": now, "src": "self"}
@@ -1030,6 +1101,10 @@ def new_member(h, em="", ev=False, rp=False):
         r["em"], r["ev"] = em, bool(ev)
     if rp:
         r["rp"] = True
+    if ph:
+        r["ph"] = ph
+    if nm:
+        r["nm"] = nm
     return r
 
 
@@ -1051,9 +1126,13 @@ def auth_register():
         return jsonify(error="محاولات تسجيل كتير. جرّب بعد شوية."), 429
     n = str(d.get("username", "")).strip().lower()
     p = str(d.get("password", "")).strip()
-    em = norm_email(d.get("email")) if str(d.get("email", "")).strip() else ""
-    if str(d.get("email", "")).strip() and not em:
-        return jsonify(error="الإيميل مش مكتوب صح"), 400
+    em = norm_email(d.get("email"))
+    if not em:
+        return jsonify(error="اكتب إيميل صحيح"), 400
+    ph = norm_phone(d.get("phone"))
+    if not ph:
+        return jsonify(error="اكتب رقم تليفون صحيح (مثال: 01012345678)"), 400
+    nm = norm_name(d.get("name"))
     if not USER_RX.fullmatch(n):
         return jsonify(error="الاسم 3-20 حرف إنجليزي أو أرقام أو _ . -"), 400
     if n == APP_USER.lower():
@@ -1064,7 +1143,11 @@ def auth_register():
         us = users_load()
         if n in us:
             return jsonify(error="الاسم ده متاخد، اختار اسم تاني"), 400
-        us[n] = new_member(generate_password_hash(p), em, False)
+        if email_taken(us, em):
+            return jsonify(error="الإيميل ده مسجّل قبل كده. ادخل بيه أو استرجع حسابك."), 400
+        if find_by_phone(us, ph):
+            return jsonify(error="رقم التليفون ده مسجّل قبل كده."), 400
+        us[n] = new_member(generate_password_hash(p), em, False, False, ph, nm)
         users_save(us)
         rec = us[n]
     return _login_user(n, rec, d, ip)
@@ -1168,7 +1251,10 @@ def auth_email_verify():
                     return jsonify(error="الباسورد لازم 6 حروف على الأقل"), 400
             else:
                 pw, rp = secrets.token_urlsafe(14), True    # تسجيل سريع: باسورد عشوائي، الدخول بعد كده بكود أو يحدد باسورد من حسابه
-            us[n] = new_member(generate_password_hash(pw), em, True, rp)
+            ph = norm_phone(d.get("phone"))
+            if ph and find_by_phone(us, ph):
+                ph = ""        # الكود اتصرف خلاص: ما نرفضش التسجيل، بس الرقم المكرر ما بيتحفظش
+            us[n] = new_member(generate_password_hash(pw), em, True, rp, ph, norm_name(d.get("name")))
             users_save(us)
             un, rec = n, us[n]
     return _login_user(un, rec, d, ip)
@@ -1635,7 +1721,32 @@ def me():
         out["lock_msg"] = msg
         out["watch_prov"] = prov_pref(g.user, "watch")[0] or "auto"
         out["dl_prov"] = prov_pref(g.user, "download")[0] or "auto"
+        _r = users_load().get(g.user) or {}
+        out["contact"] = {"em": _r.get("em", ""), "ev": bool(_r.get("ev")), "ph": _r.get("ph", ""), "nm": _r.get("nm", "")}
+        out["need_contact"] = not (_r.get("em") and _r.get("ph"))
     return jsonify(out)
+
+
+@app.post("/me/contact")
+def me_contact():
+    """العضو يضيف/يعدّل التليفون والإيميل والاسم بتوعه"""
+    if g.role == "admin":
+        return jsonify(error="ده للأعضاء بس"), 400
+    if rl_hit("contact:" + g.user, 20, 3600):
+        return jsonify(error="محاولات كتير. جرّب بعد شوية."), 429
+    d = request.get_json(silent=True) or {}
+    with USERS_LOCK:
+        us = users_load()
+        rec = us.get(g.user)
+        if not rec:
+            return jsonify(error="المستخدم مش موجود"), 404
+        err = _apply_contact(us, g.user, rec, d)
+        if err:
+            return jsonify(error=err), 400
+        us[g.user] = rec
+        users_save(us)
+    return jsonify(ok=True, need_contact=not (rec.get("em") and rec.get("ph")),
+                   contact={"em": rec.get("em", ""), "ev": bool(rec.get("ev")), "ph": rec.get("ph", ""), "nm": rec.get("nm", "")})
 
 
 def _ad_provider():
@@ -1660,6 +1771,8 @@ def users_list():
     for n, v in sorted(us.items()):
         pl = plan_of(v)
         items.append({"name": n, "c": v.get("c", 0), "lock": lock_of(n)[0],
+                      "em": v.get("em", ""), "ev": bool(v.get("ev")), "ph": v.get("ph", ""), "nm": v.get("nm", ""),
+                      "src": v.get("src", ""),
                       "msg": v.get("nodl_msg", ""),
                       "wp": v.get("wp", ""), "dp": v.get("dp", ""), "ad": bool(v.get("ad")),
                       "plan": pl["state"], "until": pl["until"], "left": pl["left"],
@@ -1723,7 +1836,29 @@ def users_add():
         if n in us:
             return jsonify(error="المستخدم موجود بالفعل"), 400
         # العضو الجديد مجاني: يتصفح بس (مفيش مشاهدة ولا تحميل ولا IPTV) لحد ما الأدمن يفعّل له باقة مميزة
-        us[n] = {"h": generate_password_hash(p), "c": int(time.time()), "plan": "free", "plan_at": int(time.time())}
+        rec = {"h": generate_password_hash(p), "c": int(time.time()), "plan": "free", "plan_at": int(time.time()), "src": "admin"}
+        err = _apply_contact(us, n, rec, d)
+        if err:
+            return jsonify(error=err), 400
+        us[n] = rec
+        users_save(us)
+    return jsonify(ok=True)
+
+
+@app.post("/users/<name>/contact")
+def users_contact(name):
+    """الأدمن يعدّل (أو يمسح) الاسم/التليفون/الإيميل لأي عضو"""
+    name = name.strip().lower()
+    d = request.get_json(silent=True) or {}
+    with USERS_LOCK:
+        us = users_load()
+        rec = us.get(name)
+        if rec is None:
+            return jsonify(error="المستخدم مش موجود"), 404
+        err = _apply_contact(us, name, rec, d, allow_clear=True)
+        if err:
+            return jsonify(error=err), 400
+        us[name] = rec
         users_save(us)
     return jsonify(ok=True)
 
