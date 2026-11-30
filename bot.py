@@ -1908,9 +1908,18 @@ def inbox_reply(mid):
     if not text:
         return jsonify(error="اكتب الرد"), 400
 
+    who = []
+
     def f(m, lst):
         m["rep"], m["rt"], m["read"], m["seen"] = text, int(time.time()), True, False
-    return _inbox_edit(mid, f)
+        who.append(m.get("u"))
+    resp = _inbox_edit(mid, f)
+    if who and who[0]:
+        try:
+            push_send(who[0], "رد جديد من الأدمن 💬", text[:140], "", "reply")
+        except Exception:
+            pass
+    return resp
 
 
 @app.post("/users/inbox/<mid>/read")
@@ -1941,6 +1950,13 @@ def ad_key():
 @app.get("/users")
 def users_list():
     us = users_load()
+    try:
+        _pd = push_load()
+        _pn = {u: len(v) for u, v in _pd["fcm"].items()}
+        for u, v in _pd["subs"].items():
+            _pn[u] = _pn.get(u, 0) + len(v)
+    except Exception:
+        _pn = {}
     items = []
     for n, v in sorted(us.items()):
         pl = plan_of(v)
@@ -1950,7 +1966,7 @@ def users_list():
                       "msg": v.get("nodl_msg", ""),
                       "wp": v.get("wp", ""), "dp": v.get("dp", ""), "ad": bool(v.get("ad")),
                       "plan": pl["state"], "until": pl["until"], "left": pl["left"],
-                      "legacy": pl["legacy"], "st": int(v.get("st", 0)), "susp": bool(v.get("susp")), "lim": lim_of(v),
+                      "legacy": pl["legacy"], "pn": _pn.get(n, 0), "st": int(v.get("st", 0)), "susp": bool(v.get("susp")), "lim": lim_of(v),
                       "on": {t: sum(1 for s in sess_of(v).values() if s.get("ty") == t and time.time() - float(s.get("ls", 0) or 0) < SESS_ACTIVE) for t in DTYPES}})
     return jsonify(items=items)
 
@@ -2175,7 +2191,13 @@ def _mail_card(title, big, rows, foot):
 
 
 def notify_premium(name, rec, how, days, until, code=""):
-    """إيميل «تم تفعيل اشتراكك المميز». بيرجع True لو اتبعت، وفشله ما بيأثّرش على التفعيل."""
+    """إشعار موبايل + إيميل «تم تفعيل اشتراكك المميز». بيرجع True لو الإيميل اتبعت، وفشله ما بيأثّرش على التفعيل."""
+    try:
+        push_send(name, "تم تجديد اشتراكك ✅",
+                  "اشتراكك المميز شغّال (%s)%s" % (dur_ar(days), (" وينتهي في " + date_ar(until)) if until else ""),
+                  "", "sub")
+    except Exception:
+        pass
     em = rec.get("em")
     if not em or not mail_on():
         return False
@@ -2240,6 +2262,44 @@ def _expiry_run():
     return {"mail": True, "sent": len(done), "pending": max(0, len(todo) - 40)}
 
 
+def _expiry_push_run():
+    """إشعار موبايل قبل انتهاء الاشتراك بـ 3 أيام + عند الانتهاء (مرة لكل مدة)."""
+    now = time.time()
+    todo = []
+    with USERS_LOCK:
+        us = users_load()
+        for n, r in us.items():
+            if not isinstance(r, dict):
+                continue
+            pl = plan_of(r, now)
+            u = int(pl["until"] or 0)
+            if not u:
+                continue
+            if pl["state"] == "premium" and u - now <= 3 * 86400 and r.get("rpn") != u:
+                todo.append((n, "soon", u))
+            elif pl["state"] == "expired" and now - u <= 3 * 86400 and r.get("epn") != u:
+                todo.append((n, "end", u))
+    done = []
+    for n, kind, u in todo[:60]:
+        try:
+            if kind == "soon":
+                left = max(1, int((u - now + 86399) // 86400))
+                push_send(n, "اشتراكك هيخلص قريب ⏳", "باقي %d يوم (ينتهي %s). جدّد من «عندي كود بريميم»." % (left, date_ar(u)), "", "subsoon")
+            else:
+                push_send(n, "انتهى اشتراكك المميز", "انتهى في %s. كلّم الأدمن أو اكتب كود جديد للتجديد." % date_ar(u), "", "subend")
+            done.append((n, kind, u))
+        except Exception:
+            pass
+    if done:
+        with USERS_LOCK:
+            us = users_load()
+            for n, kind, u in done:
+                if n in us:
+                    us[n]["rpn" if kind == "soon" else "epn"] = u
+            users_save(us)
+    return {"sent": len(done), "pending": max(0, len(todo) - 60)}
+
+
 def _cron_ok():
     want = os.environ.get("CRON_KEY", "") or os.environ.get("CRON_SECRET", "")
     got = request.args.get("key", "") or request.headers.get("X-Cron-Key", "")
@@ -2253,7 +2313,12 @@ def _cron_ok():
 def cron_expiry():
     if not _cron_ok():
         return jsonify(error="forbidden"), 403
-    return jsonify(ok=True, **_expiry_run())
+    out = dict(_expiry_run())
+    try:
+        out["push"] = _expiry_push_run()
+    except Exception as e:
+        out["push_err"] = str(e)[:120]
+    return jsonify(ok=True, **out)
 
 
 @app.get("/me/subs")
@@ -10351,6 +10416,7 @@ def push_load():
         d = {}
     d.setdefault("subs", {})
     d.setdefault("state", {})
+    d.setdefault("fcm", {})        # توكنات أجهزة الأندرويد: {user: [token, ...]}
     return d
 
 
@@ -10404,7 +10470,7 @@ def vapid_keys():
         return pem, f.read().strip()
 
 
-def push_send(user, title, body, url="", tag=""):
+def _webpush_send(user, title, body, url="", tag=""):
     if webpush is None:
         return 0
     pem, _ = vapid_keys()
@@ -10429,6 +10495,143 @@ def push_send(user, title, body, url="", tag=""):
         d["subs"][user] = keep
         push_save(d)
     return sent
+
+
+# ----------------- إشعارات الأندرويد (Firebase Cloud Messaging) -----------------
+# بتوصل حتى والموبايل مقفول والتطبيق مقفول. المتغير المطلوب على السيرفر:
+#   FCM_SERVICE_ACCOUNT = محتوى ملف الـ service account JSON (أو base64 منه)
+# (Firebase Console ← Project settings ← Service accounts ← Generate new private key)
+FCM_SA_RAW = os.environ.get("FCM_SERVICE_ACCOUNT", "").strip()
+FCM_CHANNEL = os.environ.get("FCM_CHANNEL", "torflix_alerts")
+_FCM = {"tok": "", "exp": 0.0, "sa": None}
+FCM_LOCK = threading.Lock()
+
+
+def _fcm_sa():
+    if _FCM["sa"] is None:
+        sa, raw = {}, FCM_SA_RAW
+        if raw:
+            try:
+                if not raw.lstrip().startswith("{"):
+                    raw = base64.b64decode(raw).decode("utf-8")
+                sa = json.loads(raw)
+            except Exception:
+                sa = {}
+        _FCM["sa"] = sa if isinstance(sa, dict) else {}
+    return _FCM["sa"]
+
+
+def fcm_on():
+    sa = _fcm_sa()
+    return bool(sa.get("private_key") and sa.get("client_email") and sa.get("project_id"))
+
+
+def _fcm_access_token():
+    """OAuth2 token لـ FCM (JWT موقّع RS256 بمكتبة cryptography الموجودة أصلًا)."""
+    with FCM_LOCK:
+        now = time.time()
+        if _FCM["tok"] and _FCM["exp"] - 120 > now:
+            return _FCM["tok"]
+        sa = _fcm_sa()
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import padding
+
+        def b64(x):
+            return base64.urlsafe_b64encode(x).rstrip(b"=")
+        head = b64(json.dumps({"alg": "RS256", "typ": "JWT"}).encode())
+        claim = b64(json.dumps({
+            "iss": sa["client_email"], "scope": "https://www.googleapis.com/auth/firebase.messaging",
+            "aud": "https://oauth2.googleapis.com/token", "iat": int(now), "exp": int(now) + 3300}).encode())
+        key = serialization.load_pem_private_key(sa["private_key"].encode(), password=None)
+        sig = key.sign(head + b"." + claim, padding.PKCS1v15(), hashes.SHA256())
+        jwt = (head + b"." + claim + b"." + b64(sig)).decode()
+        r = requests.post("https://oauth2.googleapis.com/token", timeout=10, data={
+            "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion": jwt})
+        d = r.json()
+        if "access_token" not in d:
+            raise Exception("FCM auth: " + str(d.get("error_description") or d.get("error") or r.status_code))
+        _FCM["tok"] = d["access_token"]
+        _FCM["exp"] = now + int(d.get("expires_in", 3300))
+        return _FCM["tok"]
+
+
+def fcm_send_one(token, title, body, url="", tag=""):
+    """1 = اتبعت، 0 = فشل مؤقت، -1 = التوكن ميت (الجهاز مسح التطبيق) فيتشال."""
+    sa = _fcm_sa()
+    msg = {"token": token,
+           "notification": {"title": title[:100], "body": body[:400]},
+           "data": {"url": url or "", "tag": tag or "", "title": title[:100], "body": body[:400]},
+           "android": {"priority": "HIGH", "ttl": "86400s",
+                       "notification": {"channel_id": FCM_CHANNEL, "tag": tag or None,
+                                        "default_sound": True, "notification_priority": "PRIORITY_HIGH"}}}
+    if not tag:
+        msg["android"]["notification"].pop("tag")
+    for attempt in (1, 2):
+        try:
+            r = requests.post("https://fcm.googleapis.com/v1/projects/%s/messages:send" % sa["project_id"],
+                              json={"message": msg}, timeout=10,
+                              headers={"Authorization": "Bearer " + _fcm_access_token()})
+            if r.status_code == 200:
+                return 1
+            if r.status_code == 401 and attempt == 1:
+                _FCM["tok"] = ""
+                continue
+            txt = r.text or ""
+            if r.status_code == 404 or "UNREGISTERED" in txt or "registration token is not a valid" in txt:
+                return -1
+            return 0
+        except Exception:
+            return 0
+    return 0
+
+
+def fcm_send_user(user, title, body, url="", tag=""):
+    if not fcm_on():
+        return 0
+    with PUSH_LOCK:
+        toks = list(push_load()["fcm"].get(user, []))
+    if not toks:
+        return 0
+    sent, dead = 0, []
+    for t in toks:
+        r = fcm_send_one(t, title, body, url, tag)
+        if r == 1:
+            sent += 1
+        elif r == -1:
+            dead.append(t)
+    if dead:
+        with PUSH_LOCK:
+            d = push_load()
+            d["fcm"][user] = [x for x in d["fcm"].get(user, []) if x not in dead]
+            push_save(d)
+    return sent
+
+
+def push_send(user, title, body, url="", tag=""):
+    """إشعار لعضو على كل أجهزته: أندرويد (FCM) + متصفح (Web Push)."""
+    n = 0
+    try:
+        n += fcm_send_user(user, title, body, url, tag)
+    except Exception:
+        pass
+    n += _webpush_send(user, title, body, url, tag)
+    return n
+
+
+def push_many(users, title, body, url="", tag=""):
+    """إشعار لمجموعة أعضاء بالتوازي. بيرجع (عدد الأعضاء اللي وصلهم، إجمالي الأجهزة)."""
+    users = list(users)
+    if not users:
+        return 0, 0
+
+    def one(u):
+        try:
+            return push_send(u, title, body, url, tag)
+        except Exception:
+            return 0
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        res = list(ex.map(one, users))
+    return sum(1 for x in res if x), sum(res)
 
 
 def follows_of(user):
@@ -10558,10 +10761,64 @@ def push_unsubscribe():
     return jsonify(ok=True)
 
 
+@app.post("/push/fcm")
+def push_fcm_register():
+    """التطبيق بيسجّل توكن الجهاز (FirebaseMessaging) على حساب العضو الحالي."""
+    tok = str((request.get_json(silent=True) or {}).get("token") or "").strip()
+    if not (20 <= len(tok) <= 400) or any(c.isspace() for c in tok):
+        return jsonify(error="توكن غير صالح"), 400
+    with PUSH_LOCK:
+        d = push_load()
+        for u in list(d["fcm"]):                 # نفس الجهاز اتسجّل بحساب تاني: شيله من القديم
+            if tok in d["fcm"][u] and u != g.user:
+                d["fcm"][u] = [x for x in d["fcm"][u] if x != tok]
+        lst = [x for x in d["fcm"].get(g.user, []) if x != tok]
+        lst.append(tok)
+        d["fcm"][g.user] = lst[-5:]
+        push_save(d)
+    return jsonify(ok=True, enabled=fcm_on())
+
+
+@app.post("/push/fcm/unregister")
+def push_fcm_unregister():
+    tok = str((request.get_json(silent=True) or {}).get("token") or "").strip()
+    with PUSH_LOCK:
+        d = push_load()
+        d["fcm"][g.user] = [x for x in d["fcm"].get(g.user, []) if x != tok]
+        push_save(d)
+    return jsonify(ok=True)
+
+
+@app.post("/users/notify")
+def users_notify():
+    """الأدمن: إشعار لعضو معيّن (to=اسمه) أو للجميع (to=all). بيوصل والموبايل مقفول."""
+    d = request.get_json(silent=True) or {}
+    to = str(d.get("to") or "").strip().lower()
+    title = str(d.get("title") or "").strip()[:80] or "TorFlix"
+    body = str(d.get("body") or "").strip()[:300]
+    if len(body) < 2:
+        return jsonify(error="اكتب نص الإشعار"), 400
+    if not to:
+        return jsonify(error="اختار العضو أو الجميع"), 400
+    if not fcm_on() and webpush is None:
+        return jsonify(error="الإشعارات مش متظبطة: ضيف FCM_SERVICE_ACCOUNT في Variables السيرفر"), 400
+    with USERS_LOCK:
+        names = sorted(users_load())
+    if to == "all":
+        targets = names + [APP_USER.lower()]
+    elif to in names or to == APP_USER.lower():
+        targets = [to]
+    else:
+        return jsonify(error="المستخدم مش موجود"), 404
+    tag = "adm" + secrets.token_hex(3)
+    reached, devices = push_many(targets, title, body, str(d.get("url") or "")[:200], tag)
+    return jsonify(ok=True, users=len(targets), reached=reached, devices=devices)
+
+
 @app.post("/push/test")
 def push_test():
-    if webpush is None:
-        return jsonify(error="ضيف pywebpush في requirements.txt وأعد النشر"), 400
+    if webpush is None and not fcm_on():
+        return jsonify(error="الإشعارات مش متظبطة على السيرفر (FCM_SERVICE_ACCOUNT أو pywebpush)"), 400
     try:
         n = push_send(g.user, "🔔 إشعار تجريبي", "الإشعارات شغالة ✅", "", "test")
     except Exception as ex:
@@ -10571,8 +10828,8 @@ def push_test():
 
 @app.post("/push/check")
 def push_check():
-    if webpush is None:
-        return jsonify(error="ضيف pywebpush في requirements.txt وأعد النشر"), 400
+    if webpush is None and not fcm_on():
+        return jsonify(error="الإشعارات مش متظبطة على السيرفر"), 400
     r = run_exclusive(check_episodes)
     return jsonify(r if r is not None else {"error": "فحص تاني شغال دلوقتي"})
 
@@ -13414,6 +13671,7 @@ def cron_ru():
     try:
         if not rl_hit("expiry-run", 1, 21600):
             out["expiry"] = _expiry_run()
+            out["expiry_push"] = _expiry_push_run()
     except Exception as e:
         out["expiry_err"] = str(e)[:120]
     return jsonify(ok=True, **out)
