@@ -2123,6 +2123,133 @@ def users_plan(name):
     return jsonify(ok=True, plan=pl["state"], until=pl["until"], left=pl["left"])
 
 
+# ----------------- أكواد البريميم: الأدمن يعمل كود بمدة، والعضو يكتبه فيتحوّل بريميم -----------------
+CODES_FILE = os.path.join(DATA_DIR, "codes.json")
+CODES_LOCK = threading.Lock()
+CODE_ALPHA = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"      # من غير حروف/أرقام بتتلخبط (0 O 1 I)
+
+
+def codes_load():
+    try:
+        d = store_load(CODES_FILE)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def code_norm(x):
+    c = re.sub(r"[^A-Z0-9]", "", str(x or "").upper())
+    if len(c) == 14 and c.startswith("TF"):
+        c = c[2:]
+    return "TF-%s-%s-%s" % (c[:4], c[4:8], c[8:12]) if len(c) == 12 else ""
+
+
+@app.post("/users/codes")
+def codes_create():
+    """إنشاء كود/أكواد بريميم: days/months (0 و0 = دائم)، count من 1 لـ 50، note اختياري"""
+    d = request.get_json(silent=True) or {}
+    try:
+        days = max(0, min(36500, int(d.get("days") or 0)))
+        months = max(0, min(1200, int(d.get("months") or 0)))
+        count = max(1, min(50, int(d.get("count") or 1)))
+    except (TypeError, ValueError):
+        return jsonify(error="المدة والعدد لازم يكونوا أرقام"), 400
+    note = str(d.get("note") or "").strip()[:60]
+    total = days + months * 30
+    now = int(time.time())
+    out = []
+    with CODES_LOCK:
+        cs = codes_load()
+        if len(cs) + count > 2000:
+            return jsonify(error="عدد الأكواد كبير، امسح المستخدمة الأول"), 400
+        for _ in range(count):
+            while True:
+                raw = "".join(secrets.choice(CODE_ALPHA) for _ in range(12))
+                code = "TF-%s-%s-%s" % (raw[:4], raw[4:8], raw[8:])
+                if code not in cs:
+                    break
+            cs[code] = {"d": total, "c": now, "n": note}
+            out.append(code)
+        store_save(CODES_FILE, cs)
+    return jsonify(ok=True, codes=out, days=total)
+
+
+@app.get("/users/codes")
+def codes_list():
+    items = []
+    for k, v in codes_load().items():
+        u = v.get("used") or {}
+        items.append({"code": k, "d": v.get("d", 0), "c": v.get("c", 0), "n": v.get("n", ""),
+                      "u": u.get("u", ""), "t": u.get("t", 0)})
+    items.sort(key=lambda x: -x["c"])
+    return jsonify(items=items)
+
+
+@app.post("/users/codes/del")
+def codes_del():
+    """مسح كود واحد (code) أو كل الأكواد المستخدمة (used=true)"""
+    d = request.get_json(silent=True) or {}
+    with CODES_LOCK:
+        cs = codes_load()
+        if d.get("used"):
+            for k in [k for k, v in cs.items() if v.get("used")]:
+                cs.pop(k)
+        else:
+            code = code_norm(d.get("code"))
+            if code not in cs:
+                return jsonify(error="الكود مش موجود"), 404
+            cs.pop(code)
+        store_save(CODES_FILE, cs)
+    return jsonify(ok=True)
+
+
+@app.post("/me/redeem")
+def me_redeem():
+    """العضو يكتب كود: الباقة تتحول بريميم بمدة الكود (لو عنده مدة شغالة بتتزوّد عليها)"""
+    if g.role == "admin":
+        return jsonify(error="الأدمن مش محتاج كود"), 400
+    if rl_hit("redeem:" + g.user, 10, 3600) or rl_hit("redeem-ip:" + client_ip(), 40, 3600):
+        return jsonify(error="محاولات كتير. جرّب بعد شوية."), 429
+    code = code_norm((request.get_json(silent=True) or {}).get("code"))
+    if not code:
+        return jsonify(error="الكود مش مكتوب صح"), 400
+    with CODES_LOCK:
+        cs = codes_load()
+        c = cs.get(code)
+        if not c:
+            return jsonify(error="الكود غلط"), 400
+        if c.get("used"):
+            return jsonify(error="الكود ده اتستخدم قبل كده"), 400
+        with USERS_LOCK:
+            us = users_load()
+            rec = us.get(g.user)
+            if not rec:
+                return jsonify(error="المستخدم مش موجود"), 404
+            now = time.time()
+            cur = plan_of(rec, now)
+            if cur["state"] == "premium" and not cur["until"]:
+                return jsonify(error="حسابك مميز بدون مدة أصلًا، مفيش داعي للكود."), 400
+            days = int(c.get("d") or 0)
+            if days <= 0:
+                rec["plan"], rec["until"] = "premium", 0
+            else:
+                base = cur["until"] if (cur["state"] == "premium" and cur["until"]) else now
+                rec["plan"], rec["until"] = "premium", int(base + days * 86400)
+            rec["plan_at"] = int(now)
+            c["used"] = {"u": g.user, "t": int(now)}
+            cs[code] = c
+            store_save(CODES_FILE, cs)
+            try:
+                us[g.user] = rec
+                users_save(us)
+            except Exception:
+                c.pop("used", None)
+                store_save(CODES_FILE, cs)
+                return jsonify(error="حصلت مشكلة، جرّب تاني"), 500
+            pl = plan_of(rec)
+    return jsonify(ok=True, days=days, plan={"state": pl["state"], "until": pl["until"], "left": pl["left"]})
+
+
 @app.get("/users/export")
 def users_export():
     """نسخة احتياطية للأدمن: كل المستخدمين (بالباقات) + سجل النشاط. بتتنزّل كملف JSON."""
