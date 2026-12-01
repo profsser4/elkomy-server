@@ -492,8 +492,11 @@ SUSP_MSG = "⛔ حسابك اتوقف لأنه اتفتح على أجهزة أك
 SEEN = {}
 
 
+DEV_WARN = "ايه ياعم انت هندي 😂 هتفتح اكتر من جهاز ليه؟ كلم عمو السيد علشان يسمحلك باكتر من جهاز."
+
+
 def kick_msg(st):
-    m = "اتقفلت هنا لأن الحساب اتفتح على جهاز تاني زيادة عن العدد المسموح لحسابك."
+    m = DEV_WARN + "\nاتقفلت هنا لأن الحساب اتفتح على جهاز تاني."
     if st:
         m += f"\n⚠️ تحذير {st} من {MAX_STRIKES}: لو اتكرر الحساب هيتوقف."
     return m
@@ -837,7 +840,7 @@ def _login_user(u, rec, d, ip):
                     us[u] = rec
                     users_save(us)
                     return jsonify(ok=False, suspended=True, title="الحساب موقوف", error=SUSP_MSG), 423
-                warn = (f"⚠️ تحذير {strikes} من {MAX_STRIKES}: حسابك مسموح له بـ {tot} جهاز بس، "
+                warn = (DEV_WARN + f"\n\n⚠️ تحذير {strikes} من {MAX_STRIKES}: حسابك مسموح له بـ {tot} جهاز بس، "
                         f"فاتقفل الجهاز الأقدم. لو اتكرر الحساب هيتوقف.")
             sid = uuid.uuid4().hex[:12]
             ss[dv] = {"sid": sid, "ty": ty, "ls": int(now), "lg": int(now)}
