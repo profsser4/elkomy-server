@@ -11935,6 +11935,23 @@ def _mu_links(res):
     return out
 
 
+def _mu_pick(ls, link):
+    """من مرايا MultiUp: (أفضل رابط، باقي الروابط المدعومة في الدابريد). المدعوم = دومين في ws_hosts (TorBox + AllDebrid + مزوّدينك)."""
+    try:
+        hosts = ws_hosts().get("hosts") or set()
+    except Exception:
+        hosts = set()
+    sup = [(n, u) for n, u in ls if hosts and _host_ok(urlparse(u).netloc, hosts)] or ls   # لو مفيش مدعوم مؤكد منرميش حاجة
+    best = None
+    for w in _mu_hosts_pref():
+        best = next((u for n, u in sup if w in n.lower() or w in u.lower()), None)
+        if best:
+            break
+    best = best or (sup[0][1] if sup else link)
+    alts = [{"h": str(n)[:30], "u": u} for n, u in sup if u != best][:8]
+    return best, alts
+
+
 def _mu_find(name):
     """بيدوّر في ملفات حساب MultiUp على ملف بنفس الاسم (عشان ما نرفعش نفس الملف مرتين، ونلاقي الرابط لو الطلب انقطع)."""
     user, pw = _mu_creds()
@@ -12001,13 +12018,8 @@ def _mu_call(p, ep, body):
         if st != "completed":
             return {}                                   # لسه بيتسحب/بيترفع
         ls = _mu_links(res)
-        best = None
-        for w in _mu_hosts_pref():
-            best = next((u for n, u in ls if w in n.lower() or w in u.lower()), None)
-            if best:
-                break
-        best = best or (ls[0][1] if ls else link)
-        return {"execution_date": int(time.time()), "result": [{"status": "OK", "download_link": best, "mu": link}]}
+        best, alts = _mu_pick(ls, link)
+        return {"execution_date": int(time.time()), "result": [{"status": "OK", "download_link": best, "mu": link, "alts": alts}]}
     raise MuError("MultiUp: عملية مش مدعومة: " + ep)
 
 
@@ -13063,6 +13075,10 @@ def _ru_sync_core():
                 dl = r.get("download_link")
                 if r.get("status") == "OK" and dl:
                     ent.update(ok=True, link=dl)
+                    if r.get("mu"):
+                        ent["mu"] = r["mu"]                      # الرابط الأساسي في MultiUp
+                    if r.get("alts"):
+                        ent["alts"] = r["alts"][:8]              # باقي المرايا المدعومة في الدابريد
                     if name:
                         ren.append({"url": dl, "filename": name})
                 else:
@@ -13263,6 +13279,35 @@ def ru_links():
             prog = {"name": st_.get("name") or "", "pct": int(100 * int(st_.get("done") or 0) / sz) if sz else 0,
                     "mb": round(int(st_.get("done") or 0) / 1048576)}
     return jsonify(ok=True, files=files, pending=pend, queued=qn, errs=errs[:3], cool=_fi_cool_left(), prog=prog, watch=({"on": bool(w.get("on")), "n": len(w.get("seen") or [])} if w else None))
+
+
+@app.post("/ru/mirrors")
+def ru_mirrors():
+    """للأدمن: بيجيب من MultiUp الروابط المدعومة في الدابريد للملفات المرفوعة ويضيفها (5 ملفات في المرة)."""
+    key = str((request.get_json(silent=True) or {}).get("key") or "")[:60]
+    data = _ru_data()
+    files = ((data.get("links") or {}).get(key) or {}).get("files") or []
+    todo = [f for f in files if f.get("ok") and not f.get("alts") and (f.get("mu") or f.get("name"))]
+    done = 0
+    for f in todo[:5]:
+        try:
+            mu = f.get("mu") or _mu_find(f.get("name") or "")
+            if not mu:
+                continue
+            res = (_mu_call(None, "info", {"id": mu}).get("result") or [{}])[0]
+            if not res.get("download_link"):
+                continue                       # لسه بيترفع على المرايا
+            f["mu"] = mu
+            f["alts"] = res.get("alts") or []
+            done += 1
+        except Exception:
+            continue
+    if done:
+        with RU_LOCK:
+            cur = _ru_data()
+            cur.setdefault("links", {})[key] = {**((cur.get("links") or {}).get(key) or {}), "files": files}
+            store_save(RU_FILE, cur)
+    return jsonify(ok=True, done=done, left=max(0, len(todo) - 5))
 
 
 @app.get("/ru/status")
@@ -13918,16 +13963,19 @@ def lib_go():
     files = ((_ru_data().get("links") or {}).get(key) or {}).get("files") or []
     if not (0 <= i < len(files)) or not files[i].get("ok") or not files[i].get("link"):
         return jsonify(error="الملف مش موجود"), 404
-    resp = make_response(_generate({"link": files[i]["link"]}))
-    if resp.status_code == 200:
-        try:
-            r = resp.get_json(silent=True) or {}
-            if r.get("direct_link"):
-                r["name"] = files[i].get("name") or r.get("name")
-                act_log(g.user, "link", r.get("name"), r.get("size"), r.get("provider"))
-                return jsonify(r)
-        except Exception:
-            pass
+    cands = [files[i]["link"]] + [a.get("u") for a in (files[i].get("alts") or []) if isinstance(a, dict) and a.get("u")]
+    resp = None
+    for lk in cands[:5]:                       # الأساسي الأول، وبعده مرايا MultiUp المدعومة في الدابريد
+        resp = make_response(_generate({"link": lk}))
+        if resp.status_code == 200:
+            try:
+                r = resp.get_json(silent=True) or {}
+                if r.get("direct_link"):
+                    r["name"] = files[i].get("name") or r.get("name")
+                    act_log(g.user, "link", r.get("name"), r.get("size"), r.get("provider"))
+                    return jsonify(r)
+            except Exception:
+                pass
     return resp
 
 
