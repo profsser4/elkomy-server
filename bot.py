@@ -8104,7 +8104,8 @@ def details():
         return jsonify(error="بيانات ناقصة"), 400
     try:
         a = tmdb_get(f"/{t}/{i}", language="ar",
-                     append_to_response="credits,alternative_titles,external_ids")
+                     append_to_response="credits,alternative_titles,external_ids,images",
+                     include_image_language="ar,en,null")
         e = tmdb_get(f"/{t}/{i}", language="en-US")
         date_s = a.get("release_date") or a.get("first_air_date") or ""
         rt = a.get("runtime") or (a.get("episode_run_time") or [None])[0]
@@ -8116,7 +8117,32 @@ def details():
                 imdb = _imdb_find(t, int(i), lat, date_s[:4])
             except Exception:
                 imdb = ""
+        # إضافات لصفحة التفاصيل (لوجو، مخرج، كاتب، قنوات، طاقم بالصور، حالة، بلد)
+        try:
+            lgs = [x for x in ((a.get("images") or {}).get("logos") or [])
+                   if x.get("file_path") and not str(x["file_path"]).lower().endswith(".svg")]
+            lgs.sort(key=lambda x: (0 if x.get("iso_639_1") == "ar" else 1 if x.get("iso_639_1") == "en" else 2,
+                                    -(x.get("vote_average") or 0)))
+            crew = (a.get("credits") or {}).get("crew", [])
+            xtra = dict(
+                logo=img(lgs[0]["file_path"], "w500") if lgs else None,
+                backdrop_big=img(a.get("backdrop_path"), "w1280"),
+                directors=([c["name"] for c in crew if c.get("job") == "Director"][:2]
+                           or [c.get("name") for c in (a.get("created_by") or []) if c.get("name")][:2]),
+                writers=list(dict.fromkeys(c["name"] for c in crew
+                                           if c.get("job") in ("Writer", "Screenplay", "Story", "Teleplay")))[:3],
+                cast_full=[{"n": c.get("name"), "c": c.get("character") or "", "p": img(c.get("profile_path"), "w185")}
+                           for c in (a.get("credits") or {}).get("cast", [])[:12] if c.get("name")],
+                networks=[{"n": n.get("name"), "l": img(n.get("logo_path"), "w185")}
+                          for n in (a.get("networks") or []) if n.get("logo_path")][:6],
+                status=a.get("status") or "",
+                countries=(a.get("origin_country")
+                           or [c.get("iso_3166_1") for c in (a.get("production_countries") or []) if c.get("iso_3166_1")]),
+            )
+        except Exception:
+            xtra = {}
         return jsonify(
+            **xtra,
             id=int(i), type=t, year=date_s[:4], runtime=rt,
             lang=a.get("original_language") or "",
             title=a.get("title") or a.get("name") or "",
