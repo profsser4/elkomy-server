@@ -11942,6 +11942,43 @@ def _mu_host_names():
     return pick
 
 
+def _mu_clean(u):
+    """يشيل بارامتر الأفلييت (af=) ويصلّح &amp; من روابط MultiUp"""
+    import html as _h
+    u = _h.unescape(str(u or "")).strip()
+    u = re.sub(r"([?&])af=\d+&?", r"\1", u).rstrip("?&")
+    return u
+
+
+def _mu_hash(link):
+    m = re.search(r"[0-9a-f]{32}", str(link or ""), re.I)
+    return m.group(0).lower() if m else ""
+
+
+def _mu_scrape(link):
+    """احتياطي: بيقرا صفحة المرايا نفسها (multiup.io/en/mirror/<hash>): كل زرار فيه namehost + link + validity."""
+    h = _mu_hash(link)
+    if not h:
+        return []
+    try:
+        r = requests.get("https://multiup.io/en/mirror/" + h, timeout=25,
+                         headers={"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124 Mobile Safari/537.36",
+                                  "Accept-Language": "en"})
+    except Exception:
+        return []
+    if r.status_code != 200:
+        return []
+    out = []
+    for m in re.finditer(r'<a\b[^>]*?\bnamehost="([^"]*)"[^>]*?\blink="([^"]*)"([^>]*)>', r.text):
+        name, url, rest = m.group(1), _mu_clean(m.group(2)), m.group(3)
+        vm = re.search(r'validity="([^"]*)"', m.group(0))
+        if vm and vm.group(1).lower() in ("invalid", "dead"):
+            continue
+        if url.startswith("http") and "multiup.io" not in url:      # USENET = رابط داخلي /download-fast: مش مدعوم في الدابريد
+            out.append((name, url))
+    return out
+
+
 def _mu_links(res):
     """بيطلّع [(اسم الموقع, الرابط)] من رد check-file مهما كان شكل hosts."""
     out = []
@@ -11956,6 +11993,7 @@ def _mu_links(res):
             url = str(h.get("url") or h.get("link") or h.get("download_link") or "")
             st = str(h.get("validity") or h.get("status") or h.get("valid") or "").lower()
             bad = any(x in st for x in ("invalid", "dead", "not_found", "error", "false"))
+        url = _mu_clean(url)
         if url.startswith("http") and not bad:
             out.append((name, url))
     return out
@@ -12043,7 +12081,7 @@ def _mu_call(p, ep, body):
             raise MuError("no such remote (MultiUp not_found)")
         if st != "completed":
             return {}                                   # لسه بيتسحب/بيترفع
-        ls = _mu_links(res)
+        ls = _mu_links(res) or _mu_scrape(link)
         best, alts = _mu_pick(ls, link)
         return {"execution_date": int(time.time()), "result": [{"status": "OK", "download_link": best, "mu": link, "alts": alts}]}
     raise MuError("MultiUp: عملية مش مدعومة: " + ep)
@@ -13309,31 +13347,53 @@ def ru_links():
 
 @app.post("/ru/mirrors")
 def ru_mirrors():
-    """للأدمن: بيجيب من MultiUp الروابط المدعومة في الدابريد للملفات المرفوعة ويضيفها (5 ملفات في المرة)."""
-    key = str((request.get_json(silent=True) or {}).get("key") or "")[:60]
+    """للأدمن: بيجيب مرايا MultiUp المدعومة في الدابريد ويضيفها للملفات (6 ملفات في المرة، أو ملف واحد بـ idx، ورابط يدوي بـ url)."""
+    bd = request.get_json(silent=True) or {}
+    key = str(bd.get("key") or "")[:60]
+    manual = str(bd.get("url") or "").strip()
+    only = bd.get("idx")
     data = _ru_data()
     files = ((data.get("links") or {}).get(key) or {}).get("files") or []
-    todo = [f for f in files if f.get("ok") and not f.get("alts") and (f.get("mu") or f.get("name"))]
-    done = 0
-    for f in todo[:5]:
+    if only is not None:
         try:
-            mu = f.get("mu") or _mu_find(f.get("name") or "")
-            if not mu:
-                continue
-            res = (_mu_call(None, "info", {"id": mu}).get("result") or [{}])[0]
-            if not res.get("download_link"):
-                continue                       # لسه بيترفع على المرايا
-            f["mu"] = mu
-            f["alts"] = res.get("alts") or []
-            done += 1
+            todo = [files[int(only)]]
         except Exception:
-            continue
+            return jsonify(ok=False, error="ملف غلط"), 400
+    else:
+        todo = [f for f in files if f.get("ok") and not f.get("alts")]
+    done, bad = 0, []
+    for f in todo[:6]:
+        nm = str(f.get("name") or "?")[:40]
+        try:
+            mu = manual or f.get("mu") or (_mu_find(f.get("name") or "") if f.get("name") else "")
+            if not mu:
+                bad.append(nm + ": مفيش لينك MultiUp للملف ده (الصق رابط المرايا يدوي)")
+                continue
+            ls = []
+            try:
+                ls = _mu_links(_mu_post("check-file", {"link": mu}, 40))
+            except Exception:
+                ls = []
+            if not ls:
+                ls = _mu_scrape(mu)
+            if not ls:
+                bad.append(nm + ": مفيش مرايا لسه (MultiUp لسه بيرفع أو الصفحة مقفولة)")
+                continue
+            best, alts = _mu_pick(ls, mu)
+            f["mu"] = mu
+            f["alts"] = alts
+            if best and (not f.get("link") or "multiup.io" in str(f.get("link"))):
+                f["link"] = best
+            done += 1
+        except Exception as ex:
+            bad.append(nm + ": " + str(ex)[:80])
     if done:
         with RU_LOCK:
             cur = _ru_data()
             cur.setdefault("links", {})[key] = {**((cur.get("links") or {}).get(key) or {}), "files": files}
             store_save(RU_FILE, cur)
-    return jsonify(ok=True, done=done, left=max(0, len(todo) - 5))
+    left = 0 if only is not None else max(0, len([f for f in files if f.get("ok") and not f.get("alts")]))
+    return jsonify(ok=True, done=done, left=left, bad=bad[:5])
 
 
 @app.get("/ru/status")
