@@ -690,7 +690,7 @@ _CONTACT_OK = ("/me", "/me/contact", "/me/msg", "/me/msgs", "/me/password")
 _ADMIN_WRITE = ("/settings", "/imdbfix", "/providers", "/home/layout")
 _ADMIN_ANY = ("/home/dub-refresh", "/providers", "/providers/export", "/play/diag", "/play/reports", "/subs/debug")
 # مسارات ستريميو بتغيّر إعداد مشترك للموقع كله (حساب + إضافات + مفاتيح مزوّدين): للأدمن بس
-_ADMIN_POST_EXACT = ("/stremio/login", "/stremio/sync", "/stremio/logout", "/stremio/addon")
+_ADMIN_POST_EXACT = ("/stremio/login", "/stremio/sync", "/stremio/logout", "/stremio/addon", "/addon/bind")
 
 
 def needs_admin(path, method):
@@ -6500,6 +6500,14 @@ def st_streams():
     if aid_req and (_req is None or not _req.get("stream")):
         aid_req = ""
         mid_ok = False
+    # عمل تابع لإضافة (aradeb): نفس النتيجة لـ 30 دقيقة، فالعضو التاني يلاقيها جاهزة من غير لفّة
+    _ck = None
+    if aid_req:
+        _ck = (aid_req, typ, imdb or "", tmdb, s, e, bool(is_admin))
+        with _ST_CACHE_LOCK:
+            _hit = _ST_CACHE.get(_ck)
+        if _hit and time.time() - _hit[0] < 1800:
+            return jsonify(results=_hit[1], notes=[])
 
     def usable(a):
         nm_ = a.get("name") or a.get("id")
@@ -6605,7 +6613,9 @@ def st_streams():
     with ThreadPoolExecutor(max_workers=6) as ex:
         parts = list(ex.map(one, addons))
     res = [i for p, _ in parts for i in p]
-    probe_sizes(res)
+    probe_sizes(res, cap=4 if aid_req else 10)
+    # رابط مباشر حجمه معروف وأقل من 3MB = صفحة HTML مش حلقة فيديو: مانعرضوش
+    res = [i for i in res if not (i.get("ref") and not i.get("hash") and 0 < int(i.get("size") or 0) < 3_000_000)]
     notes, skipped = [], 0
     for _, n in parts:
         if not n:
@@ -6618,7 +6628,74 @@ def st_streams():
         notes.append(f"{skipped} إضافة مش بتدعم العمل ده (404)")
     if not is_admin:
         notes = []
+    if _ck and res:
+        with _ST_CACHE_LOCK:
+            _ST_CACHE[_ck] = (time.time(), res[:150])
+            if len(_ST_CACHE) > 300:
+                for _k in sorted(_ST_CACHE, key=lambda k_: _ST_CACHE[k_][0])[:100]:
+                    _ST_CACHE.pop(_k, None)
     return jsonify(results=res[:150], notes=notes)
+
+
+# ----------------- ربط عمل (مسلسل/فيلم) بإضافة عربي لكل الأعضاء -----------------
+# الأدمن يربط المسلسل بإضافة (aradeb): أي عضو يفتحه يلاقيه من نتايج الإضافة دي بس، من غير بحث تورنت.
+_ST_CACHE = {}
+_ST_CACHE_LOCK = threading.Lock()
+ADDON_BIND_FILE = os.path.join(DATA_DIR, "addon_bind.json")
+_AB_LOCK = threading.Lock()
+
+
+def _ab_load():
+    try:
+        d = store_load(ADDON_BIND_FILE)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _ar_addon_id():
+    """الإضافة العربي اللي أي مسلسل/فيلم يعدّي عليها الأول (aradeb أولاً، وبعدها أي إضافة streams عربي)"""
+    try:
+        ads = [a for a in st_load()["addons"] if a.get("stream")]
+    except Exception:
+        return ""
+    for rx in (r"aradeb", r"arab|عرب"):
+        for a in ads:
+            if re.search(rx, str(a.get("name") or "") + " " + str(a.get("base") or ""), re.I):
+                return str(a.get("id") or "")
+    return ""
+
+
+@app.get("/addon/binds")
+def addon_binds_get():
+    return jsonify(binds=_ab_load(), ar=_ar_addon_id())
+
+
+@app.post("/addon/bind")
+def addon_bind_set():
+    b = request.get_json(silent=True) or {}
+    typ = "tv" if b.get("type") == "tv" else ("movie" if b.get("type") == "movie" else "")
+    tid = str(b.get("id", ""))
+    if not typ or not re.fullmatch(r"\d{1,9}", tid):
+        return jsonify(error="بيانات غلط"), 400
+    key = f"{typ}:{tid}"
+    with _AB_LOCK:
+        d = _ab_load()
+        if b.get("off"):
+            d.pop(key, None)
+        else:
+            aid = str(b.get("aid", ""))[:40]
+            ad = next((x for x in st_load()["addons"] if x.get("id") == aid and x.get("stream")), None)
+            if not ad:
+                return jsonify(error="الإضافة دي مش موجودة أو مش بتدي streams"), 400
+            d[key] = {"aid": aid, "mid": "", "name": str(ad.get("name") or "")[:60], "ts": int(time.time())}
+        try:
+            store_save(ADDON_BIND_FILE, d)
+        except Exception as ex:
+            return jsonify(error="تعذّر الحفظ: " + short_err(ex)), 500
+    with _ST_CACHE_LOCK:
+        _ST_CACHE.clear()
+    return jsonify(ok=True, binds=d)
 
 
 def _all_secret_keys():
