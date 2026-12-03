@@ -6486,9 +6486,12 @@ def st_streams():
                 for m in cands_for(a)]
 
     # AllDebrid بيرفض طلبات السيرفر (NO_SERVER)، فمايتحسبش مزوّد يسحب من عندنا
+    _ads = st_load()["addons"]
+    if aid_req and not any(x.get("id") == aid_req for x in _ads):
+        _ads = _ads + [x for x in _all_addons() if x.get("id") == aid_req]     # الإضافة العربي في المصدر التاني (Nuvio/Stremio)
     own = (not ADDON_DIRECT) and any(p["type"] != "alldebrid" for p in torrent_providers())
     all_keys = {p["key"] for p in load() if p.get("key")}
-    for a_ in st_load()["addons"]:
+    for a_ in _ads:
         all_keys |= {m.group(2) for m in DEBRID_RX.finditer(
             unquote(urlparse(a_["base"]).path))}
     all_keys = {k for k in all_keys if len(k) >= 8}   # مفتاح قصير كان بيطابق أي رابط ويشيل كل الإضافات
@@ -6496,7 +6499,7 @@ def st_streams():
     why = {}
     # العمل مفتوح من قسم إضافة كتالوج بس (Streaming Catalogs / Asian-TV / ArabCinemeta...): مفيهاش streams،
     # فمانحصرش التشغيل عليها، ونبحث في كل إضافات المصادر
-    _req = next((x for x in st_load()["addons"] if x.get("id") == aid_req), None) if aid_req else None
+    _req = next((x for x in _ads if x.get("id") == aid_req), None) if aid_req else None
     if aid_req and (_req is None or not _req.get("stream")):
         aid_req = ""
         mid_ok = False
@@ -6599,11 +6602,11 @@ def st_streams():
         except Exception as ex:
             return [], f"{a['name']}: {short_err(ex)}"
 
-    addons = [a for a in st_load()["addons"] if usable(a)]
+    addons = [a for a in _ads if usable(a)]
     if not addons:
         if not imdb_ok:
             return jsonify(error="المسلسل/الفيلم ده ملوش رقم IMDb، وإضافاتك بتدوّر برقم IMDb بس. جرّب البحث بالاسم الإنجليزي في التورنت، أو ضيف إضافة مصادر بتدعم رقم TMDB (زي Nuvio).")
-        total = len(st_load()["addons"])
+        total = len(_ads)
         msg = "مفيش مصادر متاحة للنوع ده حالياً."
         if total == 0:
             msg += " (مفيش أي إضافة مضافة في المصدر الحالي «%s» — تأكد من تبويب الإضافات)" % st_load().get("_src")
@@ -6653,16 +6656,34 @@ def _ab_load():
         return {}
 
 
+def _all_addons():
+    """إضافات المصدرين (Stremio + Nuvio) مع بعض، من غير تكرار"""
+    out, seen = [], set()
+    for src in ("stremio", "nuvio"):
+        try:
+            for a in st_load(src)["addons"]:
+                if a.get("id") not in seen:
+                    seen.add(a.get("id"))
+                    out.append(a)
+        except Exception:
+            pass
+    return out
+
+
 def _ar_addon_id():
     """الإضافة العربي اللي أي مسلسل/فيلم يعدّي عليها الأول (aradeb أولاً، وبعدها أي إضافة streams عربي)"""
-    try:
-        ads = [a for a in st_load()["addons"] if a.get("stream")]
-    except Exception:
-        return ""
+    ads = [a for a in _all_addons() if a.get("stream")]
     for rx in (r"aradeb", r"arab|عرب"):
         for a in ads:
             if re.search(rx, str(a.get("name") or "") + " " + str(a.get("base") or ""), re.I):
                 return str(a.get("id") or "")
+    try:      # مفيش اسم واضح: أكتر إضافة الأدمن ربط بيها مسلسلات
+        from collections import Counter
+        c = Counter(v.get("aid") for v in _ab_load().values() if isinstance(v, dict) and v.get("aid"))
+        if c:
+            return str(c.most_common(1)[0][0])
+    except Exception:
+        pass
     return ""
 
 
@@ -6685,7 +6706,7 @@ def addon_bind_set():
             d.pop(key, None)
         else:
             aid = str(b.get("aid", ""))[:40]
-            ad = next((x for x in st_load()["addons"] if x.get("id") == aid and x.get("stream")), None)
+            ad = next((x for x in _all_addons() if x.get("id") == aid and x.get("stream")), None)
             if not ad:
                 return jsonify(error="الإضافة دي مش موجودة أو مش بتدي streams"), 400
             d[key] = {"aid": aid, "mid": "", "name": str(ad.get("name") or "")[:60], "ts": int(time.time())}
@@ -7112,7 +7133,35 @@ def hb_page(b, skip):
             ex["vote_count.gte"] = 200
         else:
             ex["sort_by"] = "popularity.desc"
+        frm = ""
+        if so == "new":
+            wk = int(b.get("days") or NEW_WEEK_DAYS)
+            frm = (today - timedelta(days=wk)).isoformat()
+            ex["vote_count.gte"] = 0
+            if t == "movie":
+                ex[df + ".gte"] = frm
+            else:      # مسلسل: أي حلقة نزلت في الأسبوع، وبنفلتر بعدها على «مسلسل جديد» أو «موسم جديد»
+                ex.pop(df + ".gte", None)
+                ex.pop(df + ".lte", None)
+                ex["air_date.gte"], ex["air_date.lte"] = frm, today.isoformat()
+                ex["sort_by"] = "popularity.desc"
         it, mo = _discover_page(t, ex, skip)
+        if so == "new" and t == "tv":
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                infs = list(pool.map(lambda x_: _tv_new_info(x_["id"]) if x_.get("id") else None, it))
+            keep = []
+            for x_, inf in zip(it, infs):
+                if not inf:
+                    continue
+                new_season = inf["season"] >= 2 and inf["sdate"] >= frm
+                new_series = bool(inf["first"]) and inf["first"] >= frm
+                if new_season or new_series:
+                    x_["date"] = inf["sdate"] if new_season else inf["first"]
+                    if new_season:
+                        x_["badge"] = f"🆕 موسم {inf['season']}"
+                    x_["year"] = (x_["date"] or x_.get("year") or "")[:4]
+                    keep.append(x_)
+            it = sorted(keep, key=lambda x_: x_.get("date") or "", reverse=True)
         items += it
         more = more or mo
     if len(types) == 2:
@@ -11343,8 +11392,9 @@ def x_interest_impl():
 
 
 # ================= الجديد فقط + التصنيف العمري =================
-NEW_DAYS_MOVIE = 21        # الفيلم يفضل «جديد» كام يوم من نزوله (غيّر الرقم لو عاوز مدة أقل/أكتر)
-NEW_DAYS_TV = 21           # المسلسل/الكرتون: كام يوم من أول عرض
+NEW_WEEK_DAYS = 7           # أي «جديد» بيفضل أسبوع وبعدين بيختفي
+NEW_DAYS_MOVIE = 7         # الفيلم يفضل «جديد» كام يوم من نزوله (غيّر الرقم لو عاوز مدة أقل/أكتر)
+NEW_DAYS_TV = 7             # المسلسل/الكرتون: كام يوم من أول عرض
 NEW_MIN_POP_MOVIE = 6      # حد أدنى للشعبية عشان مايظهرش أفلام مجهولة
 NEW_MIN_POP_TV = 4
 NEW_ROW_MAX = 20           # أقصى عدد أعمال في الصف
@@ -11451,6 +11501,29 @@ def _age_txt(n):
     return f"من {n} أيام" if n <= 10 else f"من {n} يوم"
 
 
+_TVNEW_CACHE = {}
+
+
+def _tv_new_info(tid):
+    """آخر موسم نزل للمسلسل وتاريخه: عشان الموسم الجديد يظهر في «الجديد» حتى لو المسلسل نفسه قديم (موسم 2025 وموسم 2026)"""
+    h = _TVNEW_CACHE.get(tid)
+    if h and time.time() - h[0] < 6 * 3600:
+        return h[1]
+    out = None
+    try:
+        d = tmdb_get(f"/tv/{tid}", language="ar")
+        tdy = date.today().isoformat()
+        seas = [x for x in (d.get("seasons") or []) if (x.get("season_number") or 0) >= 1 and x.get("air_date") and x["air_date"] <= tdy]
+        last = max(seas, key=lambda x: x["air_date"]) if seas else {}
+        out = {"first": d.get("first_air_date") or "", "season": last.get("season_number") or 0, "sdate": last.get("air_date") or ""}
+    except Exception:
+        out = None
+    if len(_TVNEW_CACHE) > 3000:
+        _TVNEW_CACHE.clear()
+    _TVNEW_CACHE[tid] = (time.time(), out)
+    return out
+
+
 def build_new():
     today = date.today()
     tdy = today.isoformat()
@@ -11463,8 +11536,8 @@ def build_new():
         ("tv", "all", NEW_MIN_POP_TV, "/discover/tv", {"first_air_date.gte": gt, "first_air_date.lte": tdy}),
         ("tv", "kr", NEW_MIN_POP_TV, "/discover/tv", {"with_origin_country": "KR", "first_air_date.gte": gt, "first_air_date.lte": tdy}),
         ("tv", "in", NEW_MIN_POP_TV, "/discover/tv", {"with_origin_country": "IN", "first_air_date.gte": gt, "first_air_date.lte": tdy}),
-        ("movie", "ar", 1.5, "/discover/movie", {"with_original_language": "ar", "without_genres": "99", "primary_release_date.gte": gm, "primary_release_date.lte": tdy}),
-        ("tv", "ar", 1.5, "/discover/tv", {"with_original_language": "ar", "first_air_date.gte": gt, "first_air_date.lte": tdy}),
+        ("movie", "ar", 0.5, "/discover/movie", {"with_original_language": "ar", "without_genres": "99", "primary_release_date.gte": gm, "primary_release_date.lte": tdy}),
+        ("tv", "ar", 0.5, "/discover/tv", {"with_original_language": "ar", "first_air_date.gte": gt, "first_air_date.lte": tdy}),
     ]
     with ThreadPoolExecutor(max_workers=8) as ex:
         results = list(ex.map(lambda j: _new_discover(j[3], j[4]), jobs))
@@ -11476,6 +11549,30 @@ def build_new():
             key = (j[0], x["id"])
             if key not in cand:
                 cand[key] = (x, j[1])
+    # مواسم جديدة لمسلسلات قديمة: نزل لها موسم في آخر أسبوع (أجنبي وعربي)
+    season_of = {}
+    try:
+        air_jobs = [(NEW_MIN_POP_TV, {}), (0.5, {"with_original_language": "ar"})]
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            air_res = list(ex.map(lambda j: _new_discover("/discover/tv", dict({"air_date.gte": gt, "air_date.lte": tdy}, **j[1])), air_jobs))
+        seas_cand = {}
+        for j, res in zip(air_jobs, air_res):
+            for x in res:
+                if not x.get("poster_path") or (x.get("popularity") or 0) < j[0]:
+                    continue
+                k = ("tv", x["id"])
+                if k not in cand and k not in seas_cand:
+                    seas_cand[k] = x
+        sk = list(seas_cand.keys())[:60]
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            infos = dict(zip(sk, ex.map(lambda k: _tv_new_info(k[1]), sk)))
+        for k in sk:
+            inf = infos.get(k)
+            if inf and inf["season"] >= 2 and gt <= inf["sdate"] <= tdy:
+                cand[k] = (seas_cand[k], "season")
+                season_of[k] = inf
+    except Exception:
+        pass
     keys = list(cand.keys())
     with ThreadPoolExecutor(max_workers=8) as ex:
         certs = dict(zip(keys, ex.map(lambda k: cert_of(k[0], k[1]), keys)))
@@ -11483,6 +11580,9 @@ def build_new():
     for (ty, tid), (x, src) in cand.items():
         c = certs[(ty, tid)]
         d_s = x.get("release_date") or x.get("first_air_date") or ""
+        sinf = season_of.get((ty, tid))
+        if sinf:
+            d_s = sinf["sdate"]          # الموسم الجديد: تاريخ نزول الموسم
         lg = x.get("original_language") or ""
         badge = _FLAGS.get(lg, "")
         if src != "us" and d_s:
@@ -11490,7 +11590,10 @@ def build_new():
                 badge = (badge + " " + _age_txt((today - date.fromisoformat(d_s)).days)).strip()
             except Exception:
                 pass
-        it = {"id": tid, "type": ty, "year": d_s[:4], "title": x.get("title") or x.get("name") or "",
+        if sinf:
+            badge = (f"🆕 موسم {sinf['season']} " + badge).strip()
+        it = {"id": tid, "type": ty, "year": d_s[:4], "date": d_s, "season": (sinf or {}).get("season", 0),
+              "title": x.get("title") or x.get("name") or "",
               "rating": round(x.get("vote_average") or 0, 1), "poster": img(x.get("poster_path"), "w342"),
               "badge": badge, "cl": c["label"], "lv": c["lvl"], "lg": lg, "pop": x.get("popularity") or 0}
         if 16 in (x.get("genre_ids") or []):
@@ -11502,7 +11605,7 @@ def build_new():
         if c["ok"] and x.get("backdrop_path") and (x.get("overview") or "").strip():
             hero.append(dict(it, overview=(x.get("overview") or "")[:220], backdrop=img(x["backdrop_path"], "w1280")))
     for lst in (foreign, arabic, toons, hero):
-        lst.sort(key=lambda i: -i["pop"])
+        lst.sort(key=lambda i: (i.get("date") or "", i["pop"]), reverse=True)   # الأحدث الأول
     rows = []
     for rid, title, lst in (("new-for", "🌍 جديد أجنبي", foreign), ("new-ar", "🇪🇬 جديد عربي", arabic), ("new-toon", "🧸 كرتون وأنمي جديد", toons)):
         if lst:
