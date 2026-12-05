@@ -14,6 +14,8 @@ Variables المطلوبة:
   GH_TOKEN            GitHub fine-grained token بصلاحية Contents: Read and write على الريبو
   GH_REPO             owner/repo اللي فيه bot.py (و index.html لو في نفس الريبو)
 اختياري:
+  AI_EDIT_BASE_URL    عنوان API بديل (وسيط). الافتراضي https://api.anthropic.com
+                      لو متحدد لعنوان تاني، المفتاح بيتقري من AI_EDIT_KEY بس
   AI_EDIT_FILES       الافتراضي bot.py,index.html — لو index.html في ريبو تاني: owner/repo:index.html
                       ولو في مجلد فرعي: backend/bot.py
   GH_BRANCH           الافتراضي: الـ branch الأساسي للريبو
@@ -51,7 +53,17 @@ def _env(name, default=""):
     return (os.environ.get(name) or default).strip().strip("\"'")
 
 
+_OFFICIAL = "https://api.anthropic.com"
+
+
+def _base():
+    b = _env("AI_EDIT_BASE_URL", _OFFICIAL).rstrip("/")
+    return b[:-3] if b.endswith("/v1") else b
+
+
 def _key():
+    if _base() != _OFFICIAL:
+        return _env("AI_EDIT_KEY")      # مفتاح Anthropic الرسمي ماينفعش يتبعت لأي وسيط
     for n in ("AI_EDIT_KEY", "ANTHROPIC_API_KEY"):
         v = _env(n)
         if v:
@@ -466,9 +478,14 @@ def _claude(system, msgs):
     body = {"model": _model(), "max_tokens": 6000, "tools": TOOLS, "messages": msgs,
             "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]}
     hdr = {"x-api-key": _key(), "anthropic-version": "2023-06-01", "content-type": "application/json"}
+    base = _base()
+    if not base.startswith("https://"):
+        raise RuntimeError("AI_EDIT_BASE_URL لازم يبدأ بـ https://")
+    if base != _OFFICIAL:
+        hdr["authorization"] = "Bearer " + _key()      # بعض الوسطاء بيطلبوه بالشكل ده
     r = None
     for i in range(3):
-        r = requests.post("https://api.anthropic.com/v1/messages", headers=hdr, json=body, timeout=(10, 110))
+        r = requests.post(base + "/v1/messages", headers=hdr, json=body, timeout=(10, 110))
         if r.status_code in (429, 500, 502, 503, 529) and i < 2:
             time.sleep(2 + 3 * i)
             continue
@@ -663,7 +680,7 @@ def ai_status():
     d = _doc()
     miss = []
     if not _key():
-        miss.append("ANTHROPIC_API_KEY (مفتاح Anthropic)")
+        miss.append("ANTHROPIC_API_KEY (مفتاح Anthropic)" if _base() == _OFFICIAL else "AI_EDIT_KEY (مفتاح الوسيط)")
     if not _env("GH_TOKEN"):
         miss.append("GH_TOKEN (توكن GitHub بصلاحية Contents: Read and write)")
     if not _env("GH_REPO") and not all(v["repo"] for v in _files().values()):
@@ -702,7 +719,7 @@ def ai_start():
     if len(req) < 5:
         return jsonify(error="اكتب التعديل المطلوب"), 400
     if not _key():
-        return jsonify(error="ضيف ANTHROPIC_API_KEY في Variables"), 400
+        return jsonify(error="ضيف ANTHROPIC_API_KEY (أو AI_EDIT_KEY لو بتستخدم وسيط) في Variables"), 400
     if not _env("GH_TOKEN"):
         return jsonify(error="ضيف GH_TOKEN و GH_REPO في Variables"), 400
     with _DL:
