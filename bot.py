@@ -5961,11 +5961,26 @@ def st_catalogs(m):
     return out
 
 
+def _st_meta(man):
+    """بيانات العرض من manifest الإضافة (للكارت في شاشة الإضافات)"""
+    man = man if isinstance(man, dict) else {}
+    res = []
+    for r in man.get("resources") or []:
+        nm = r.get("name") if isinstance(r, dict) else r
+        if nm and str(nm) not in res:
+            res.append(str(nm))
+    bh = man.get("behaviorHints") or {}
+    return {"ver": str(man.get("version") or "")[:20], "desc": str(man.get("description") or "")[:300],
+            "logo": str(man.get("logo") or man.get("icon") or "")[:400], "res": res[:12],
+            "cfg": bool(bh.get("configurable") or bh.get("configurationRequired"))}
+
+
 def st_add(d, base, man):
     ex = next((a for a in d["addons"] if a["base"] == base), None)
     if ex:
         if man:
             ex["catalogs"] = st_catalogs(man)
+            ex.update(_st_meta(man))
         return False
     info = st_info(man)
     d["addons"].append({
@@ -5975,6 +5990,7 @@ def st_add(d, base, man):
         "types": (info or {}).get("types", []),
         "prefixes": (info or {}).get("prefixes", []),
         "catalogs": st_catalogs(man),
+        **_st_meta(man),
     })
     return True
 
@@ -6121,7 +6137,10 @@ def st_list():
     return jsonify(
         src=d.get("_src"), logged=bool(d.get("authKey")), email=d.get("email", ""), n=n,
         items=[{"id": a["id"], "name": a["name"], "stream": a["stream"],
-                "base": a.get("base", ""), "solo": is_solo(a)} for a in d["addons"]])
+                "base": a.get("base", ""), "solo": is_solo(a), "off": bool(a.get("off")),
+                "ver": a.get("ver", ""), "desc": a.get("desc", ""), "logo": a.get("logo", ""),
+                "res": a.get("res", []), "types": a.get("types", []), "ncat": len(a.get("catalogs") or []),
+                "cfg": bool(a.get("cfg")), "prefixes": a.get("prefixes", [])} for a in d["addons"]])
 
 
 @app.post("/stremio/addons/<aid>/move")
@@ -6179,8 +6198,36 @@ def st_edit(aid):
             a["name"] = name
         if "solo" in b:
             a["solo"] = bool(b["solo"])      # إضافة معزولة: مش بتتدمج مع أي إضافة تانية
+        if "on" in b:
+            a["off"] = not bool(b["on"])     # تعطيل مؤقت: الإضافة تفضل موجودة بس مش بتشتغل
         st_save(d)
+    CAT_CACHE.clear()
     return jsonify(ok=True)
+
+
+@app.post("/stremio/addons/<aid>/refresh")
+def st_refresh(aid):
+    """بيعيد قراءة manifest الإضافة (كتالوجات/موارد/إصدار)"""
+    with ST_LOCK:
+        d = st_load()
+        a = next((x for x in d["addons"] if x["id"] == aid), None)
+        if not a:
+            return jsonify(error="الإضافة مش موجودة"), 404
+        try:
+            man = st_manifest(a["base"])
+        except Exception as e:
+            return jsonify(error="الإضافة مش بترد: " + str(e)[:100]), 400
+        if not isinstance(man, dict) or not man.get("name"):
+            return jsonify(error="ده مش manifest صحيح"), 400
+        info = st_info(man)
+        a["stream"] = info is not None
+        a["types"] = (info or {}).get("types", [])
+        a["prefixes"] = (info or {}).get("prefixes", [])
+        a["catalogs"] = st_catalogs(man)
+        a.update(_st_meta(man))
+        st_save(d)
+    CAT_CACHE.clear()
+    return jsonify(ok=True, ncat=len(a["catalogs"]), ver=a.get("ver", ""))
 
 
 @app.delete("/stremio/addons/<aid>")
@@ -6514,6 +6561,9 @@ def st_streams():
 
     def usable(a):
         nm_ = a.get("name") or a.get("id")
+        if a.get("off"):
+            why[nm_] = "الإضافة معطّلة"
+            return False
         if aid_req and a.get("id") != aid_req:
             return False                 # العمل من قسم إضافة معيّنة: مانجيبش نتايج من إضافات تانية
         if is_solo(a) and a.get("id") != aid_req:
@@ -6860,6 +6910,8 @@ def new_entry(a, c, on=True):
 def home_default(d):
     out = [dict(DUB_ENTRY)]
     for a in d["addons"]:
+        if a.get("off"):
+            continue
         for c in a.get("catalogs") or []:
             out.append(new_entry(a, c, len(out) < 11))
     return out
@@ -7261,6 +7313,8 @@ def _tmdb_upgrade(items):
 
 
 def cat_items(a, e):
+    if a.get("off"):
+        return []
     key = (a["id"], e["ty"], e["c"], e.get("g", ""))
     hit = CAT_CACHE.get(key)
     if hit and time.time() - hit[0] < 1800:
@@ -11225,6 +11279,8 @@ def _metas_to_items(metas, ty):
 
 
 def cat_items_page(a, e, skip):
+    if a.get("off"):
+        return [], 0
     """صفحة كاملة من كتالوج إضافة (للمزيد). بترجع (items, raw_count)"""
     path = f"/catalog/{e['ty']}/{quote(e['c'], safe='')}"
     extra = []
