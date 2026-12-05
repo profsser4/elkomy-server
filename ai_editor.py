@@ -96,7 +96,15 @@ def _doc():
     d.setdefault("usd", 0.0)
     d.setdefault("tin", 0)
     d.setdefault("tout", 0)
+    d.setdefault("credit", None)       # الرصيد اللي الأدمن سجّله (بالدولار)
+    d.setdefault("base", 0.0)          # الصرف الإجمالي وقت تسجيل الرصيد
     return d
+
+
+def _left(d):
+    if d.get("credit") is None:
+        return None
+    return round(float(d["credit"]) - (d.get("usd", 0) - d.get("base", 0)), 4)
 
 
 def _put(d):
@@ -404,7 +412,8 @@ Rules:
 5. New backend routes that change data must check g.role == "admin" unless the request says otherwise. Escape user content in HTML.
 6. After editing, `read` the changed region once to verify, then call `finish`.
 7. If the request is unclear, risky or impossible, do not guess: call `finish` with a short question/explanation and make no edits.
-8. `finish.summary` is shown to the admin: Egyptian Arabic, short bullets — what changed, in which file, and anything they must do (new env var, restart)."""
+8. The admin may attach a screenshot of the problem. You cannot browse the live site, so use the screenshot only to understand what they mean, then locate the code with grep.
+9. `finish.summary` is shown to the admin: Egyptian Arabic, short bullets — what changed, in which file, and anything they must do (new env var, restart)."""
 
 TOOLS = [
     {"name": "grep", "description": "Case-insensitive regex search in one file. Returns matching lines with line numbers.",
@@ -624,6 +633,8 @@ def _step(jid, resume=False):
             j["diff"] = j.get("diff") or {}
         elif j["turn"] >= MAX_TURNS:
             j.update(status="error", error="وصلت للحد الأقصى من الخطوات — قسّم الطلب لطلبات أصغر")
+        elif j.get("left0") is not None and j["usd"] >= j["left0"]:
+            j.update(status="error", error="الرصيد المسجّل خلص (%.2f$)" % j["usd"])
         elif j["usd"] >= float(_env("AI_EDIT_MAX_USD", "1.5") or 1.5):
             j.update(status="error", error="وصلت لحد الصرف للطلب الواحد (%.2f$)" % j["usd"])
         if u:
@@ -660,9 +671,26 @@ def ai_status():
     if not _S.get("kv"):
         miss.append("Redis (Upstash/KV) — لازم عشان الحالة تفضل محفوظة")
     return jsonify(ok=True, missing=miss, model=_model(), files=list(_files()),
-                   usd=round(d.get("usd", 0), 4), tin=d.get("tin", 0), tout=d.get("tout", 0),
+                   usd=round(d.get("usd", 0), 4), credit=d.get("credit"), left=_left(d), tin=d.get("tin", 0), tout=d.get("tout", 0),
                    job=_pub(d.get("job")), hist=[{k: h.get(k) for k in ("id", "t", "req", "summary", "usd", "files", "undone")}
                                                  for h in d.get("hist", [])[-12:]][::-1])
+
+
+@bp.post("/aiedit/credit")
+def ai_credit():
+    if not _admin():
+        return _deny()
+    try:
+        v = float((request.get_json(silent=True) or {}).get("amount"))
+    except (TypeError, ValueError):
+        return jsonify(error="اكتب رقم"), 400
+    if not 0 <= v <= 10000:
+        return jsonify(error="رقم غلط"), 400
+    with _DL:
+        d = _doc()
+        d["credit"], d["base"] = round(v, 4), d.get("usd", 0)
+        _put(d)
+    return jsonify(ok=True, left=round(v, 4))
 
 
 @bp.post("/aiedit/start")
@@ -682,6 +710,9 @@ def ai_start():
         j = d.get("job")
         if j and j.get("status") == "running" and j.get("lease") and time.time() - j["lease"] < LEASE_SEC:
             return jsonify(error="فيه طلب شغّال دلوقتي"), 409
+        left0 = _left(d)
+    if left0 is not None and left0 <= 0.01:
+        return jsonify(error="الرصيد المسجّل خلص — اشحن في Anthropic وحدّث الرصيد من المربع"), 400
     finfo, refs = {}, {}
     try:
         for lb in _files():
@@ -690,10 +721,18 @@ def ai_start():
             refs[lb] = ref
     except Exception as e:
         return jsonify(error=str(e)[:300]), 500
+    img = str(b.get("image") or "")
+    first = "Admin request (Egyptian Arabic):\n" + req
+    if img:
+        m = re.match(r"data:(image/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$", img)
+        if not m or len(img) > 450000:
+            return jsonify(error="الصورة مش مناسبة أو كبيرة"), 400
+        first = [{"type": "image", "source": {"type": "base64", "media_type": m.group(1), "data": m.group(2)}},
+                 {"type": "text", "text": first + "\n(The admin attached a screenshot above.)"}]
     jid = "j" + format(int(time.time() * 1000), "x")
     job = {"id": jid, "req": req, "status": "running", "t": int(time.time()), "turn": 0, "usd": 0.0,
-           "log": ["🚀 بدأت — قريت الملفات"], "ops": [], "refs": refs, "finfo": finfo, "files": [],
-           "msgs": [{"role": "user", "content": "Admin request (Egyptian Arabic):\n" + req}]}
+           "log": ["🚀 بدأت — قريت الملفات"], "left0": left0, "ops": [], "refs": refs, "finfo": finfo, "files": [],
+           "msgs": [{"role": "user", "content": first}]}
     with _DL:
         d = _doc()
         d["job"] = job
