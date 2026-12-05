@@ -14340,3 +14340,17 @@ def lib_rmfile():
             (data.get("lib") or {}).pop(key, None)
         store_save(RU_FILE, data)
     return jsonify(ok=True)
+
+
+# ---------------- مربع «عدّل المشروع بـ Claude» (للأدمن فقط) — الكود في ai_editor.py ----------------
+try:
+    try:
+        import ai_editor
+    except ImportError:
+        import importlib.util as _ilu
+        _sp = _ilu.spec_from_file_location("ai_editor", os.path.join(os.path.dirname(os.path.abspath(__file__)), "ai_editor.py"))
+        ai_editor = _ilu.module_from_spec(_sp)
+        _sp.loader.exec_module(ai_editor)
+    ai_editor.init(app, store_load, store_save, DATA_DIR, KV_ON)
+except Exception as _e:
+    print("ai_editor مش شغّال:", _e)
