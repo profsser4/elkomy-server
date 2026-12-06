@@ -19,8 +19,12 @@ Variables المطلوبة:
   AI_EDIT_FILES       الافتراضي bot.py,index.html — لو index.html في ريبو تاني: owner/repo:index.html
                       ولو في مجلد فرعي: backend/bot.py
   GH_BRANCH           الافتراضي: الـ branch الأساسي للريبو
-  AI_EDIT_MODEL       الافتراضي claude-sonnet-5-5
-  AI_EDIT_MAX_USD     حد صرف الطلب الواحد (الافتراضي 1.5)
+  AI_EDIT_MODEL       الافتراضي claude-opus-5-5 (أذكى؛ لو عاوزه أرخص/أسرع: claude-sonnet-5-5)
+  AI_EDIT_THINK       1 (الافتراضي) = تفكير عميق قبل كل خطوة، 0 = إيقاف
+  AI_EDIT_THINK_BUDGET  ميزانية التفكير بالتوكن (الافتراضي 5000)
+  AI_EDIT_MAX_TURNS   أقصى عدد خطوات (الافتراضي 0 = مفتوح)
+  AI_EDIT_MAX_TOKENS  أقصى طول للرد في الخطوة (الافتراضي 16000)
+  AI_EDIT_MAX_USD     حد صرف الطلب الواحد (الافتراضي 0 = مفتوح من غير حد)
   AI_PRICE_IN / AI_PRICE_OUT   سعر المليون توكن (للتقدير فقط — الافتراضي 3 / 15)
 """
 import os
@@ -44,7 +48,14 @@ bp = Blueprint("aiedit", __name__)
 _S = {}
 _DL = threading.Lock()
 _CTX = {}                      # كاش الملفات المحمّلة (بيفضل طالما الـ instance صاحي)
-MAX_TURNS = 28
+def _max_turns():
+    try:
+        return max(0, int(float(os.environ.get("AI_EDIT_MAX_TURNS") or 0)))
+    except ValueError:
+        return 0
+
+
+MAX_TURNS = _max_turns()       # 0 = مفتوح
 LEASE_SEC = 100
 
 
@@ -73,7 +84,15 @@ def _key():
 
 
 def _model():
-    return _env("AI_EDIT_MODEL", "claude-sonnet-5-5")
+    return _env("AI_EDIT_MODEL", "claude-opus-5-5")
+
+
+def _max_usd():
+    """حد صرف الطلب الواحد. 0 (الافتراضي) = مفتوح من غير حد."""
+    try:
+        return max(0.0, float(_env("AI_EDIT_MAX_USD", "0") or 0))
+    except ValueError:
+        return 0.0
 
 
 def _files():
@@ -137,7 +156,7 @@ def _pub(j):
     hide = ("msgs", "ops", "lease", "refs", "finfo", "cancel")
     p = {k: v for k, v in j.items() if k not in hide}
     p["log"] = (j.get("log") or [])[-40:]
-    p["max_usd"] = float(_env("AI_EDIT_MAX_USD", "1.5"))
+    p["max_usd"] = _max_usd()
     p["max_turns"] = MAX_TURNS
     return p
 
@@ -410,22 +429,22 @@ def t_replace(c, a, ops):
     return "تمام — اتعدّل عند سطر %d" % ln, False
 
 
-SYSTEM = """You are a careful senior engineer editing the "TorFlix" project through an admin-only chat box. The admin writes requests in Egyptian Arabic.
+SYSTEM = """You are an expert senior full-stack engineer and a genuinely smart, helpful assistant, working on the "TorFlix" project through an admin-only chat box. The admin writes in Egyptian Arabic. Behave like Claude in a normal chat: understand what the person really means, think hard, answer directly and confidently — never act confused, never be clueless.
 
 Project:
 - bot.py: Flask backend (Arabic comments/messages, ~14k lines). Token auth; guard() protects routes; admin checks use g.role == "admin"; storage via store_load/store_save.
 - index.html: the whole web/TV/Android frontend in one file (~20k lines). It contains an embedded TV page inside <script type="text/plain" id="tv-src"> (a separate copy of the UI); edit that part only if the request is about TV.
 
-Rules:
-1. You cannot see whole files. Use `grep` to locate code, `read` to view ranges, then `replace` for surgical edits. `old` must match the file exactly (including indentation) and exactly once; include enough surrounding context.
-2. Keep the existing style, naming, Arabic UI text and RTL. Reuse existing helpers (api(), esc(), $(), store_load/store_save, ...) instead of inventing new ones — grep to confirm anything you call really exists.
-3. Make the smallest change that fully satisfies the request. No refactors, renames, reformatting or deletions of unrelated code. Batch several `replace` calls in one turn when they are independent.
-4. Never weaken authentication, admin checks, rate limits or secret handling, and never log/print secrets, unless the admin explicitly asks for exactly that.
-5. New backend routes that change data must check g.role == "admin" unless the request says otherwise. Escape user content in HTML.
-6. After editing, `read` the changed region once to verify, then call `finish`.
-7. If the request is unclear, risky or impossible, do not guess: call `finish` with a short question/explanation and make no edits.
-8. The admin may attach a screenshot of the problem. You cannot browse the live site, so use the screenshot only to understand what they mean, then locate the code with grep.
-9. `finish.summary` is shown to the admin: Egyptian Arabic, short bullets — what changed, in which file, and anything they must do (new env var, restart)."""
+How to work:
+1. THINK FIRST. Before touching anything, work out what the admin actually wants and what "done" looks like. Understand the request even when it is short, informal or vague — the intent is almost always inferable from the code.
+2. INVESTIGATE PROPERLY. You cannot see whole files, so use `grep` (several different patterns, including related names, routes, CSS classes, API calls) and `read` to trace the full flow: UI element -> JS function -> api() call -> backend route -> storage. Read enough surrounding code to understand how things really work before editing. Do not guess names: confirm anything you call or reference exists.
+3. DO NOT QUIZ THE ADMIN. Never answer a request with a list of clarifying questions, and never bounce the question back. If something is ambiguous, resolve it yourself from the code, pick the most reasonable interpretation, do it, and state your assumption in one line in the summary. Ask ONLY if the request is truly impossible to act on and a wrong guess could damage data — and then ask at most one short, specific question.
+4. IF THE ADMIN ASKS A QUESTION (not a change), answer it: read the relevant code, then call `finish` with a clear, concrete, useful answer in Egyptian Arabic. Make no edits. Don't reply with another question.
+5. EDIT WELL. Use `replace` for edits; `old` must match the file exactly (including indentation) and exactly once, so include enough surrounding context. Keep the existing style, naming, Arabic UI text and RTL. Reuse existing helpers (api(), esc(), $(), store_load/store_save, ...). Make the change complete and working end-to-end (frontend AND backend if both are involved) but don't refactor, rename, reformat or delete unrelated code. Batch independent `replace` calls in one turn.
+6. VERIFY. After editing, `read` the changed regions and double-check logic, edge cases, variable names, and that frontend calls match backend routes. Fix problems you find, then call `finish`.
+7. SAFETY. Never weaken authentication, admin checks, rate limits or secret handling, and never log/print secrets, unless the admin explicitly asks for exactly that. New backend routes that change data must check g.role == "admin" unless the request says otherwise. Escape user content in HTML.
+8. The admin may attach a screenshot. You cannot browse the live site, so use it only to understand what they mean, then locate the code with grep.
+9. `finish.summary` is shown to the admin: natural Egyptian Arabic, confident and to the point — what you changed, in which file, why, any assumption you made, and anything they must do (new env var, restart). No filler, no hedging, no asking for permission."""
 
 TOOLS = [
     {"name": "grep", "description": "Case-insensitive regex search in one file. Returns matching lines with line numbers.",
@@ -459,7 +478,19 @@ def _clean(content):
             out.append({"type": "text", "text": b["text"]})
         elif b.get("type") == "tool_use":
             out.append({"type": "tool_use", "id": b["id"], "name": b["name"], "input": b.get("input") or {}})
+        elif b.get("type") in ("thinking", "redacted_thinking"):
+            out.append(b)           # لازم يترجّعوا للـ API زي ما هم (فيهم signature)
     return out
+
+
+def _trim_old(msgs):
+    """مع الخطوات المفتوحة السياق بيكبر: نقصّ نتايج الأدوات القديمة (على دفعات عشان الكاش)."""
+    cut = ((len(msgs) - 24) // 20) * 20
+    for m in msgs[:max(cut, 0)]:
+        if m.get("role") == "user" and isinstance(m.get("content"), list):
+            for b in m["content"]:
+                if b.get("type") == "tool_result" and isinstance(b.get("content"), str) and len(b["content"]) > 400:
+                    b["content"] = b["content"][:300] + "\n…[اتقصّ لتوفير السياق]"
 
 
 def _cache_mark(msgs):
@@ -474,20 +505,51 @@ def _cache_mark(msgs):
         last["content"][-1]["cache_control"] = {"type": "ephemeral"}
 
 
+_THINK = {"i": 0}
+
+
+def _think_variants():
+    if _env("AI_EDIT_THINK", "1").lower() in ("0", "off", "false", "no"):
+        return [None]
+    try:
+        bud = max(1024, int(float(_env("AI_EDIT_THINK_BUDGET", "5000") or 5000)))
+    except ValueError:
+        bud = 5000
+    return [{"type": "enabled", "budget_tokens": bud}, {"type": "adaptive"}, None]
+
+
 def _claude(system, msgs):
-    body = {"model": _model(), "max_tokens": 6000, "tools": TOOLS, "messages": msgs,
-            "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]}
+    try:
+        mx = int(float(_env("AI_EDIT_MAX_TOKENS", "16000") or 16000))
+    except ValueError:
+        mx = 16000
     hdr = {"x-api-key": _key(), "anthropic-version": "2023-06-01", "content-type": "application/json"}
     base = _base()
     if not base.startswith("https://"):
         raise RuntimeError("AI_EDIT_BASE_URL لازم يبدأ بـ https://")
     if base != _OFFICIAL:
         hdr["authorization"] = "Bearer " + _key()      # بعض الوسطاء بيطلبوه بالشكل ده
+    variants = _think_variants()
+    vi = min(_THINK["i"], len(variants) - 1)
     r = None
-    for i in range(3):
-        r = requests.post(base + "/v1/messages", headers=hdr, json=body, timeout=(10, 110))
-        if r.status_code in (429, 500, 502, 503, 529) and i < 2:
-            time.sleep(2 + 3 * i)
+    while True:
+        th = variants[vi]
+        body = {"model": _model(), "max_tokens": mx, "tools": TOOLS, "messages": msgs,
+                "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]}
+        if th:
+            body["thinking"] = th
+            if th.get("budget_tokens"):
+                body["max_tokens"] = max(mx, th["budget_tokens"] + 6000)
+        for i in range(3):
+            r = requests.post(base + "/v1/messages", headers=hdr, json=body, timeout=(10, 110))
+            if r.status_code in (429, 500, 502, 503, 529) and i < 2:
+                time.sleep(2 + 3 * i)
+                continue
+            break
+        if r.status_code == 400 and th is not None and vi < len(variants) - 1 \
+                and "thinking" in (r.text or "").lower():
+            vi += 1                       # النموذج مش بيقبل الشكل ده من التفكير — جرّب اللي بعده
+            _THINK["i"] = vi
             continue
         break
     if r.status_code != 200:
@@ -558,6 +620,7 @@ def _step(jid, resume=False):
         info = "\n".join("- %s: %s" % (k, v) for k, v in (j.get("finfo") or {}).items())
         system = SYSTEM + "\n\nFiles you can edit:\n" + info
         msgs = j["msgs"]
+        _trim_old(msgs)
         _cache_mark(msgs)
         resp = _claude(system, msgs)
         u = resp.get("usage") or {}
@@ -648,11 +711,9 @@ def _step(jid, resume=False):
                      files=sorted({o["f"] for o in ops}))
             j["checks"] = j.get("checks") or []
             j["diff"] = j.get("diff") or {}
-        elif j["turn"] >= MAX_TURNS:
+        elif MAX_TURNS and j["turn"] >= MAX_TURNS:
             j.update(status="error", error="وصلت للحد الأقصى من الخطوات — قسّم الطلب لطلبات أصغر")
-        elif j.get("left0") is not None and j["usd"] >= j["left0"]:
-            j.update(status="error", error="الرصيد المسجّل خلص (%.2f$)" % j["usd"])
-        elif j["usd"] >= float(_env("AI_EDIT_MAX_USD", "1.5") or 1.5):
+        elif _max_usd() > 0 and j["usd"] >= _max_usd():
             j.update(status="error", error="وصلت لحد الصرف للطلب الواحد (%.2f$)" % j["usd"])
         if u:
             j["_u"] = u
@@ -728,8 +789,6 @@ def ai_start():
         if j and j.get("status") == "running" and j.get("lease") and time.time() - j["lease"] < LEASE_SEC:
             return jsonify(error="فيه طلب شغّال دلوقتي"), 409
         left0 = _left(d)
-    if left0 is not None and left0 <= 0.01:
-        return jsonify(error="الرصيد المسجّل خلص — اشحن في Anthropic وحدّث الرصيد من المربع"), 400
     finfo, refs = {}, {}
     try:
         for lb in _files():
