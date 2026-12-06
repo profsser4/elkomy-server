@@ -6550,13 +6550,13 @@ def st_streams():
     if aid_req and (_req is None or not _req.get("stream")):
         aid_req = ""
         mid_ok = False
-    # عمل تابع لإضافة (aradeb): نفس النتيجة لـ 5 دقايق، فالعضو التاني يلاقيها جاهزة من غير لفّة
+    # عمل تابع لإضافة (aradeb): نفس النتيجة لـ 30 دقيقة، فالعضو التاني يلاقيها جاهزة من غير لفّة
     _ck = None
     if aid_req:
         _ck = (aid_req, typ, imdb or "", tmdb, s, e, bool(is_admin))
         with _ST_CACHE_LOCK:
             _hit = _ST_CACHE.get(_ck)
-        if _hit and time.time() - _hit[0] < 300:
+        if _hit and time.time() - _hit[0] < 1800:
             return jsonify(results=_hit[1], notes=[])
 
     def usable(a):
