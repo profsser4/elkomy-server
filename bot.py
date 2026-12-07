@@ -9205,7 +9205,12 @@ def subs_debug():
 @app.get("/subs/diag")
 def subs_diag():
     """تشخيص من المتصفح: /subs/diag?pw=<APP_PASS>&type=movie&id=337401  (id = رقم TMDB). بيجرّب كل مصدر وبيحمّل أول ترجمتين منه."""
+    ip = client_ip()
+    if too_many("diag:" + ip, 10):                 # المسار ده بيقبل باسورد الأدمن: من غير حد كان ممكن تخمينه بلا نهاية
+        return Response("too many attempts", status=429, mimetype="text/plain")
     if not ADMIN_OK or not hmac.compare_digest(str(request.args.get("pw", "")).encode("utf-8"), str(APP_PASS).encode("utf-8")):
+        fail_add("diag:" + ip)
+        fail_add(ip)
         return Response("forbidden", status=403, mimetype="text/plain")
     try:
         return _subs_diag_run()
@@ -10305,7 +10310,13 @@ def _subt_user(tk):
         p = json.loads(_b64d(tok))
         if int(p["exp"]) < time.time():
             return None
-        return str(p["u"])
+        u = str(p["u"])
+        if ADMIN_OK and u == APP_USER.lower():
+            return u
+        rec = users_load().get(u)
+        if not rec or rec.get("susp"):              # العضو اتمسح أو اتوقف: التذكرة القديمة (12 ساعة) ما تشتغلش
+            return None
+        return u
     except Exception:
         return None
 
