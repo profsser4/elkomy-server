@@ -22,6 +22,8 @@ Variables المطلوبة:
   AI_EDIT_MODEL       الافتراضي claude-opus-5-5 (أذكى؛ لو عاوزه أرخص/أسرع: claude-sonnet-5-5)
   AI_EDIT_THINK       1 (الافتراضي) = تفكير عميق قبل كل خطوة، 0 = إيقاف
   AI_EDIT_THINK_BUDGET  ميزانية التفكير بالتوكن (الافتراضي 5000)
+  رفع/تحميل ملفات: ملفات نصية (txt/json/csv/py/html/js/md...) و PDF بحد 300KB للملف —
+                      Claude بيقراها، يعدّل نسخة منها، أو يعمل ملف جديد وتنزّله (POST /aiedit/download)
   AI_EDIT_MAX_TURNS   أقصى عدد خطوات (الافتراضي 0 = مفتوح)
   AI_EDIT_MAX_TOKENS  أقصى طول للرد في الخطوة (الافتراضي 16000)
   AI_EDIT_MAX_USD     حد صرف الطلب الواحد (الافتراضي 0 = مفتوح من غير حد)
@@ -37,12 +39,13 @@ import hashlib
 import shutil
 import tempfile
 import posixpath
+import mimetypes
 import subprocess
 import threading
 from urllib.parse import quote
 
 import requests
-from flask import Blueprint, request, jsonify, g
+from flask import Blueprint, request, jsonify, g, Response
 
 bp = Blueprint("aiedit", __name__)
 _S = {}
@@ -153,11 +156,13 @@ def _deny():
 def _pub(j):
     if not j:
         return None
-    hide = ("msgs", "ops", "lease", "refs", "finfo", "cancel")
+    hide = ("msgs", "ops", "lease", "refs", "finfo", "cancel", "att", "out")
     p = {k: v for k, v in j.items() if k not in hide}
     p["log"] = (j.get("log") or [])[-40:]
     p["max_usd"] = _max_usd()
     p["max_turns"] = MAX_TURNS
+    p["atts"] = [{"name": k, "size": len(v)} for k, v in (j.get("att") or {}).items()]
+    p["outs"] = [{"name": k, "size": len(v)} for k, v in (j.get("out") or {}).items()]
     return p
 
 
@@ -330,6 +335,9 @@ class _Ctx:
         self.j = j
 
     def get(self, lb):
+        extra = _att_all(self.j)
+        if lb in extra:
+            return extra[lb]
         if lb not in _files():
             raise KeyError("الملف مش متاح: %s (المتاح: %s)" % (lb, ", ".join(_files())))
         if lb not in self.W:
@@ -346,6 +354,74 @@ class _Ctx:
                     t = t.replace(op["o"], op["n"], 1)
             self.W[lb] = t
         return self.W[lb]
+
+
+# ---------------------------------------------------------------- ملفات مرفوعة / ناتجة
+MAX_FILE = 300 * 1024
+MAX_OUT = 400 * 1024
+
+
+def _att_all(j):
+    d = dict(j.get("att") or {})
+    d.update(j.get("out") or {})
+    return d
+
+
+def _is_att(j, lb):
+    return lb in _att_all(j)
+
+
+def _safe_name(n):
+    n = posixpath.basename(str(n or "").replace("\\", "/")).strip()
+    n = re.sub(r"[^\w.\- ()]", "_", n)[:80].strip(". ")
+    return n
+
+
+def t_create(j, a, log):
+    name = _safe_name(a.get("name"))
+    text = a.get("content")
+    if not name or text is None:
+        return "لازم name و content", True
+    text = str(text)
+    out = j.setdefault("out", {})
+    if len(text.encode("utf-8")) > MAX_OUT:
+        return "الملف كبير زيادة (الحد %dKB) — قسّمه" % (MAX_OUT // 1024), True
+    if name not in out and len(out) >= 15:
+        return "وصلت لحد عدد الملفات الناتجة (15)", True
+    out[name] = text
+    log.append("📄 جهّزت ملف %s للتحميل" % name)
+    return "تمام — الملف %s جاهز للتحميل (%d سطر)" % (name, text.count("\n") + 1), False
+
+
+def t_replace_att(j, a, log):
+    lb = str(a.get("file") or "")
+    base = _att_all(j)[lb]
+    old, new = str(a.get("old") or ""), str(a.get("new") if a.get("new") is not None else "")
+    if not old:
+        return "old فاضي", True
+    if old == new:
+        return "old و new نفس الكلام", True
+    n = base.count(old)
+    if n == 0:
+        return "old مش موجود بالظبط — استخدم read/grep وانسخه زي ما هو", True
+    if n > 1:
+        return "old موجود %d مرات — زوّد سطور حواليه عشان يبقى فريد" % n, True
+    text = base.replace(old, new, 1)
+    if len(text.encode("utf-8")) > MAX_OUT:
+        return "الملف كبير زيادة", True
+    j.setdefault("out", {})[lb] = text      # النسخة المعدّلة بتتحمّل؛ الأصلي المرفوع ما بيتغيّرش
+    log.append("✏️ عدّلت نسخة من %s (للتحميل)" % lb)
+    return "تمام — اتعدّلت نسخة %s وهتلاقيها في التحميل" % lb, False
+
+
+def _att_tool(j, c, nm, a, log):
+    if nm == "grep":
+        log.append("🔍 بحث في ملف مرفوع %s" % a.get("file"))
+        return t_grep(c, a)
+    if nm == "read":
+        log.append("📖 قراءة ملف مرفوع %s" % a.get("file"))
+        return t_read(c, a)
+    return t_replace_att(j, a, log)
 
 
 def _ctx_for(j):
@@ -443,6 +519,7 @@ How to work:
 5. EDIT WELL. Use `replace` for edits; `old` must match the file exactly (including indentation) and exactly once, so include enough surrounding context. Keep the existing style, naming, Arabic UI text and RTL. Reuse existing helpers (api(), esc(), $(), store_load/store_save, ...). Make the change complete and working end-to-end (frontend AND backend if both are involved) but don't refactor, rename, reformat or delete unrelated code. Batch independent `replace` calls in one turn.
 6. VERIFY. After editing, `read` the changed regions and double-check logic, edge cases, variable names, and that frontend calls match backend routes. Fix problems you find, then call `finish`.
 7. SAFETY. Never weaken authentication, admin checks, rate limits or secret handling, and never log/print secrets, unless the admin explicitly asks for exactly that. New backend routes that change data must check g.role == "admin" unless the request says otherwise. Escape user content in HTML.
+8b. FILES. The admin can attach files (text/code/data/PDF) and can ask you to send/produce/modify a file. Attached text files are readable with `read`/`grep` using their name. To deliver something (a report, CSV, JSON, a fixed or converted version of an attached file, a script, a backup...) call `create_file` with the full content — the admin gets a download button; for a small fix to an attached file you may use `replace` on its name (only a downloadable copy changes). Don't put project edits in create_file: project changes go through `replace` on the project files. Mention each file you made in `finish.summary`.
 8. The admin may attach a screenshot. You cannot browse the live site, so use it only to understand what they mean, then locate the code with grep.
 9. `finish.summary` is shown to the admin: natural Egyptian Arabic, confident and to the point — what you changed, in which file, why, any assumption you made, and anything they must do (new env var, restart). No filler, no hedging, no asking for permission."""
 
@@ -460,6 +537,10 @@ TOOLS = [
      "input_schema": {"type": "object", "properties": {
          "file": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}},
          "required": ["file", "old", "new"]}},
+    {"name": "create_file", "description": "Create (or overwrite) a downloadable file for the admin: e.g. a report, CSV, JSON, script, a fixed copy of an uploaded file. The admin gets a download button. Use for any request like 'send me a file'. Does NOT change the project.",
+     "input_schema": {"type": "object", "properties": {
+         "name": {"type": "string", "description": "file name with extension"}, "content": {"type": "string"}},
+         "required": ["name", "content"]}},
     {"name": "finish", "description": "Finish the task (or ask the admin a question). The admin will review the diff before anything is applied.",
      "input_schema": {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}},
 ]
@@ -618,7 +699,11 @@ def _step(jid, resume=False):
     try:
         c = _ctx_for(j)
         info = "\n".join("- %s: %s" % (k, v) for k, v in (j.get("finfo") or {}).items())
-        system = SYSTEM + "\n\nFiles you can edit:\n" + info
+        system = SYSTEM + "\n\nProject files you can edit:\n" + info
+        att = j.get("att") or {}
+        if att or j.get("out"):
+            system += "\n\nFiles attached by the admin / created for download (usable as `file` in grep/read/replace; edits to them change only a downloadable copy, never the project):\n" + \
+                "\n".join("- %s: %d lines" % (k, v.count("\n") + 1) for k, v in _att_all(j).items())
         msgs = j["msgs"]
         _trim_old(msgs)
         _cache_mark(msgs)
@@ -633,7 +718,17 @@ def _step(jid, resume=False):
         n0, snap = len(ops), {}
         if not tus:
             txt = " ".join(b["text"] for b in content if b["type"] == "text").strip()
-            fin = txt or "خلصت."
+            cut_off = resp.get("stop_reason") == "max_tokens"
+            if (not txt or cut_off) and j.get("empty", 0) < 4:
+                # رد فاضي أو التفكير أكل كل التوكنز: مانقفلش بـ«خلصت» — نكمّل
+                j["empty"] = j.get("empty", 0) + 1
+                log.append("↻ الرد جه فاضي، بكمّل الشغل")
+                msgs.append({"role": "user", "content": "Your last reply was empty or cut off and did nothing. "
+                             "Do not stop. Continue the admin's request now: use grep/read to inspect the code, "
+                             "make the edits with replace, verify them, then call finish with a clear summary "
+                             "in Egyptian Arabic. Keep your thinking short."})
+            else:
+                fin = txt or "ماقدرتش أكمّل الطلب ده. وضّح المطلوب أكتر (اسم القسم/الصفحة) وابعته تاني."
         elif resp.get("stop_reason") == "max_tokens":
             results = [{"type": "tool_result", "tool_use_id": b["id"], "is_error": True,
                         "content": "ردّك اتقطع (طويل). اعمل تعديلات أصغر."} for b in tus]
@@ -641,7 +736,11 @@ def _step(jid, resume=False):
             for b in tus:
                 a, nm, out, bad = b["input"], b["name"], "", False
                 try:
-                    if nm in ("grep", "read", "replace"):
+                    if nm in ("grep", "read", "replace") and _is_att(j, str(a.get("file") or "")):
+                        out, bad = _att_tool(j, c, nm, a, log)
+                    elif nm == "create_file":
+                        out, bad = t_create(j, a, log)
+                    elif nm in ("grep", "read", "replace"):
                         lb = str(a.get("file") or "")
                         c.get(lb)
                         if nm == "replace":
@@ -799,15 +898,55 @@ def ai_start():
         return jsonify(error=str(e)[:300]), 500
     img = str(b.get("image") or "")
     first = "Admin request (Egyptian Arabic):\n" + req
+    att, pdfs, note = {}, [], []
+    fl = b.get("files") or []
+    if not isinstance(fl, list) or len(fl) > 6:
+        return jsonify(error="أقصى عدد ملفات 6"), 400
+    tot = 0
+    for f in fl:
+        if not isinstance(f, dict):
+            continue
+        nm = _safe_name(f.get("name")) or "file.txt"
+        data = str(f.get("data") or "")
+        m = re.match(r"data:application/pdf;base64,([A-Za-z0-9+/=]+)$", data)
+        if m:
+            if len(data) > 600000:
+                return jsonify(error="ملف PDF كبير (%s) — الحد حوالي 450KB" % nm), 400
+            pdfs.append({"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": m.group(1)}})
+            note.append("%s (PDF, attached above)" % nm)
+            continue
+        if data.startswith("data:"):
+            try:
+                text = base64.b64decode(data.split(",", 1)[1]).decode("utf-8")
+            except Exception:
+                return jsonify(error="الملف %s مش نصي (مدعوم: نص/كود/CSV/JSON/PDF)" % nm), 400
+        else:
+            text = str(f.get("text") if f.get("text") is not None else data)
+        if "\x00" in text:
+            return jsonify(error="الملف %s ثنائي مش نصي" % nm), 400
+        tot += len(text.encode("utf-8"))
+        if len(text.encode("utf-8")) > MAX_FILE or tot > 2 * MAX_FILE:
+            return jsonify(error="الملف %s كبير — الحد 300KB للملف" % nm), 400
+        if nm in _files():
+            nm = "upload_" + nm
+        att[nm] = text
+        note.append("%s (%d lines)" % (nm, text.count("\n") + 1))
+    if note:
+        first += "\n\nThe admin attached files: " + ", ".join(note) + "."
+        for k, v in att.items():
+            if len(v) <= 8000:
+                first += "\n\n--- %s ---\n%s" % (k, v)
     if img:
         m = re.match(r"data:(image/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$", img)
         if not m or len(img) > 450000:
             return jsonify(error="الصورة مش مناسبة أو كبيرة"), 400
         first = [{"type": "image", "source": {"type": "base64", "media_type": m.group(1), "data": m.group(2)}},
                  {"type": "text", "text": first + "\n(The admin attached a screenshot above.)"}]
+    if pdfs:
+        first = pdfs + [{"type": "text", "text": first}] if isinstance(first, str) else pdfs + first
     jid = "j" + format(int(time.time() * 1000), "x")
     job = {"id": jid, "req": req, "status": "running", "t": int(time.time()), "turn": 0, "usd": 0.0,
-           "log": ["🚀 بدأت — قريت الملفات"], "left0": left0, "ops": [], "refs": refs, "finfo": finfo, "files": [],
+           "log": ["🚀 بدأت — قريت الملفات"], "left0": left0, "ops": [], "refs": refs, "finfo": finfo, "files": [], "att": att, "out": {},
            "msgs": [{"role": "user", "content": first}]}
     with _DL:
         d = _doc()
@@ -825,6 +964,26 @@ def ai_step():
     if why and why != "busy":
         return jsonify(error=why), code
     return jsonify(ok=True, busy=(why == "busy"), job=_pub(j))
+
+
+@bp.get("/aiedit/download")
+@bp.post("/aiedit/download")
+def ai_download():
+    if not _admin():
+        return _deny()
+    b = request.get_json(silent=True) or {}
+    name = str(b.get("name") or request.args.get("name") or "")
+    with _DL:
+        j = _doc().get("job") or {}
+    t = (j.get("out") or {}).get(name)
+    if t is None:
+        return jsonify(error="الملف مش موجود"), 404
+    mt = mimetypes.guess_type(name)[0] or "text/plain"
+    if mt.startswith("text/") or mt in ("application/json", "application/javascript", "application/xml"):
+        mt += "; charset=utf-8"
+    return Response(t.encode("utf-8"), mimetype=mt, headers={
+        "Content-Disposition": "attachment; filename=\"file\"; filename*=UTF-8''" + quote(name),
+        "Cache-Control": "no-store"})
 
 
 @bp.post("/aiedit/cancel")
