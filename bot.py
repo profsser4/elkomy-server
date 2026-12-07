@@ -1122,6 +1122,9 @@ def gen_username(us, em):
     base = re.sub(r"[^a-z0-9_.-]", "", em.split("@")[0].lower())[:14]
     if len(base) < 3:
         base = (base + "user")[:14]
+    # الاسم لوحده الأول (من غير أرقام)، ولو متاخد بس نزوّد أرقام
+    if USER_RX.fullmatch(base) and base not in us and base != APP_USER.lower():
+        return base
     for _ in range(40):
         n = base + str(secrets.randbelow(9000) + 1000)
         if USER_RX.fullmatch(n) and n not in us and n != APP_USER.lower():
@@ -1984,7 +1987,8 @@ def users_list():
                       "msg": v.get("nodl_msg", ""),
                       "wp": v.get("wp", ""), "dp": v.get("dp", ""), "ad": bool(v.get("ad")),
                       "plan": pl["state"], "until": pl["until"], "left": pl["left"],
-                      "legacy": pl["legacy"], "pn": _pn.get(n, 0), "st": int(v.get("st", 0)), "susp": bool(v.get("susp")), "lim": lim_of(v),
+                      "legacy": pl["legacy"], "pn": _pn.get(n, 0), "rp": bool(v.get("rp")), "plan_at": int(v.get("plan_at", 0) or 0),
+                      "devs": devs_of(v), "st": int(v.get("st", 0)), "susp": bool(v.get("susp")), "lim": lim_of(v),
                       "on": {t: sum(1 for s in sess_of(v).values() if s.get("ty") == t and time.time() - float(s.get("ls", 0) or 0) < SESS_ACTIVE) for t in DTYPES}})
     return jsonify(items=items)
 
