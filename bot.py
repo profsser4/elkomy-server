@@ -6340,7 +6340,7 @@ def st_find():
         for t, lst in order:
             if lst:
                 return jsonify(type=t, id=lst[0]["id"])
-        return jsonify(error="مش لاقي العمل ده على TMDB")
+        return jsonify(error="غير متوفر مؤقتاً")
     except Exception as e:
         return jsonify(error=str(e)), 500
 
@@ -6502,6 +6502,39 @@ def _lookup_variants(q):
     return out[:6]
 
 
+def _imdb_suggest(q, typ, year):
+    """بحث IMDb (اقتراحات IMDb العامة) → قايمة tt ids مرتبة: النوع المطلوب والسنة الأول."""
+    out = []
+    series_q = ("tvSeries", "tvMiniSeries", "tvEpisode", "tvSpecial")
+    for v in _lookup_variants(q)[:3]:
+        try:
+            ch = v[:1].lower()
+            ch = ch if ch.isascii() and ch.isalnum() else "x"
+            r = requests.get("https://v3.sg.media-imdb.com/suggestion/%s/%s.json" % (ch, quote(v)),
+                             headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
+            if r.status_code != 200:
+                continue
+            for x in r.json().get("d", []):
+                tid = x.get("id") or ""
+                if not tid.startswith("tt"):
+                    continue
+                is_tv = x.get("qid") in series_q
+                y = str(x.get("y") or "")
+                score = (0 if is_tv == (typ == "tv") else 2) + (0 if (year and y == year) else (1 if year and y.isdigit() and year.isdigit() and abs(int(y) - int(year)) <= 1 else 3))
+                out.append((score, tid))
+        except Exception:
+            continue
+        if out:
+            break
+    out.sort(key=lambda z: z[0])
+    seen, ids = set(), []
+    for _, tid in out:
+        if tid not in seen:
+            seen.add(tid)
+            ids.append(tid)
+    return ids[:5]
+
+
 @app.get("/stremio/lookup")
 def st_lookup():
     q = request.args.get("q", "").strip()[:100]
@@ -6535,7 +6568,14 @@ def st_lookup():
                         if t == other and not (year.isdigit() and any(yr(x) == year for x in res)):
                             continue
                         return pick(res, t)
-        return jsonify(error="مش لاقي العمل ده على TMDB", q=q)
+        # TMDB مفيهوش: جرّب IMDb، ولو لقيت tt id هات مقابله من TMDB
+        for tid in _imdb_suggest(q, typ, year):
+            r = tmdb_get(f"/find/{tid}", external_source="imdb_id")
+            mv, tv = r.get("movie_results") or [], r.get("tv_results") or []
+            for t, lst in (("tv", tv), ("movie", mv)) if typ == "tv" else (("movie", mv), ("tv", tv)):
+                if lst:
+                    return jsonify(type=t, id=lst[0]["id"], via="imdb")
+        return jsonify(error="غير متوفر مؤقتاً", q=q)
     except Exception as ex:
         return jsonify(error=str(ex)), 500
 
