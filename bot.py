@@ -4866,27 +4866,77 @@ _MZ_HD = {
 }
 
 
-def _mz_get(u):
-    """بهيدرز متصفح موبايل ومهلة أطول وإعادة محاولة، وبيسجّل سبب الفشل. بروكسي اختياري من MOVIZ_PROXY (أو CIMA_PROXY)."""
-    px = (os.environ.get("MOVIZ_PROXY") or os.environ.get("CIMA_PROXY") or "").strip()
-    for _ in range(2):
+try:   # تقليد بصمة متصفح كروم (بيعدّي حماية Cloudflare في أغلب الحالات): pip install curl_cffi
+    from curl_cffi import requests as _cffi
+except Exception:
+    _cffi = None
+
+# دومينات الموقع (الأول اللي بيشتغل بيتحفظ). تقدر تحط دومين جديد في المتغير MOVIZ_BASE من غير تعديل الكود
+_MZ_BASES = [b for b in [(os.environ.get("MOVIZ_BASE") or "").strip().rstrip("/"), "https://movizland.tv",
+                         "https://www.moviz.land", "https://moviz.land", "https://www.movizland.tv"] if b]
+_MZ_BASE = {"v": _MZ_BASES[0]}
+
+
+def _mz_split(u):
+    """المسار بعد دومين الموقع (من أي دومين من دوميناته)، أو None لو الرابط مش للموقع."""
+    for b in _MZ_BASES:
+        if u == b or u.startswith(b + "/"):
+            return u[len(b):]
+    return None
+
+
+def _mz_is_site(u):
+    return _mz_split(u) is not None
+
+
+def _mz_one(url, base, px):
+    hd = dict(_MZ_HD)
+    hd["Referer"] = base + "/"
+    pr = {"http": px, "https": px} if px else None
+    if _cffi is not None:
         try:
-            r = _MZ_SESS.get(u, headers=_MZ_HD, timeout=25, allow_redirects=True,
-                             proxies=({"http": px, "https": px} if px else None))
-            if r.status_code != 200:
-                _MZ_ERR["last"] = "كود %d" % r.status_code
-                if r.status_code in (403, 429, 503):
-                    return None
-                continue
-            t = r.content.decode("utf-8", "ignore")
-            if "Just a moment" in t[:3000] or "cf-browser-verification" in t:
-                _MZ_ERR["last"] = "صفحة تحقق (Cloudflare)"
-                return None
-            return t
+            r = _cffi.get(url, headers=hd, timeout=15, allow_redirects=True, proxies=pr, impersonate="chrome124")
+            return r.status_code, r.content
+        except Exception:
+            pass   # لو curl_cffi فشل لأي سبب نرجع للطلب العادي
+    r = _MZ_SESS.get(url, headers=hd, timeout=15, allow_redirects=True, proxies=pr)
+    return r.status_code, r.content
+
+
+def _mz_get(u):
+    """بيجرّب دومينات الموقع واحد ورا التاني (بتقليد متصفح لو curl_cffi متسطّب) وبيفتكر الدومين الشغّال. بروكسي اختياري من MOVIZ_PROXY."""
+    px = (os.environ.get("MOVIZ_PROXY") or os.environ.get("CIMA_PROXY") or "").strip()
+    path = _mz_split(u)
+    if path is None:
+        cands = [(u, urlparse(u).scheme + "://" + urlparse(u).netloc)]
+    else:
+        order = [_MZ_BASE["v"]] + [x for x in _MZ_BASES if x != _MZ_BASE["v"]]
+        cands = [(x + path, x) for x in order]
+    errs = []
+    for url, base in cands:
+        host = urlparse(base).netloc
+        try:
+            code, raw = _mz_one(url, base, px)
         except requests.Timeout:
-            _MZ_ERR["last"] = "انتهى الوقت (Timeout)"
+            errs.append(host + ": انتهى الوقت")
+            continue
         except Exception as e:
-            _MZ_ERR["last"] = str(e)[:80]
+            errs.append(host + ": " + str(e)[:50])
+            continue
+        if code != 200:
+            errs.append("%s: كود %d" % (host, code))
+            continue
+        t = raw.decode("utf-8", "ignore")
+        if "Just a moment" in t[:3000] or "cf-browser-verification" in t:
+            errs.append(host + ": صفحة تحقق Cloudflare")
+            continue
+        if path is not None:
+            _MZ_BASE["v"] = base
+        _MZ_ERR["last"] = ""
+        return t
+    _MZ_ERR["last"] = " | ".join(errs[-5:]) or "مجهول"
+    if _cffi is None:
+        _MZ_ERR["last"] += " | (curl_cffi مش متسطّبة)"
     return None
 
 
@@ -5547,14 +5597,14 @@ def sitesearch():
     notes = []
     sres = _mz_get(MOVIZ + "/?s=" + quote(q))
     if not sres:
-        return jsonify(error="موقع MovizLand ما ردّش (%s). لو الموقع شغال عندك في المتصفح يبقى غالباً بيحظر عنوان السيرفر، جرّب بروكسي (MOVIZ_PROXY)." % (_MZ_ERR["last"] or "مجهول")), 502
+        return jsonify(error="موقع MovizLand ما ردّش (%s). غالباً بيحظر عنوان السيرفر: سطّب curl_cffi (pip install curl_cffi) أو حط بروكسي في MOVIZ_PROXY أو الدومين الجديد في MOVIZ_BASE." % (_MZ_ERR["last"] or "مجهول")), 502
     cands, seen = [], set()
     for m in re.finditer(r"<a\b([^>]*)>(.*?)</a>", sres, re.S | re.I):
         hm = re.search(r'href="([^"]+)"', m.group(1))
         if not hm:
             continue
         u = _html.unescape(hm.group(1)).split("#")[0]
-        if not u.startswith(MOVIZ + "/") or u.rstrip("/") == MOVIZ or any(x in u for x in _MZ_SKIP):
+        if not _mz_is_site(u) or (_mz_split(u) or "").strip("/") == "" or any(x in u for x in _MZ_SKIP):
             continue
         txt = _mz_clean(m.group(2)) + " " + " ".join(re.findall(r'(?:alt|title)="([^"]*)"', m.group(0))) + " " + unquote(u)
         rel = ws_rel(q, txt)
