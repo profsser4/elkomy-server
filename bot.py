@@ -192,7 +192,8 @@ if not ADMIN_OK:
     print("SECURITY: دخول الأدمن متقفل لأن APP_PASS مش متحدد أو ضعيف. حدّده من Variables بباسورد قوي.")
 REFS = {}
 FAILS = {}
-USER_RX = re.compile(r"[a-z0-9_.-]{3,20}")
+USER_RX = re.compile(r"[a-z0-9_.-]{3,20}")          # أسماء قديمة (للاستعادة من نسخة احتياطية)
+NEW_USER_RX = re.compile(r"[a-z0-9]{3,20}")         # الأسماء الجديدة: حروف إنجليزي وأرقام بس
 
 TYPES = {
     "torbox": "TorBox",
@@ -1119,15 +1120,15 @@ def otp_hash(em, code):
 
 
 def gen_username(us, em):
-    base = re.sub(r"[^a-z0-9_.-]", "", em.split("@")[0].lower())[:14]
+    base = re.sub(r"[^a-z0-9]", "", em.split("@")[0].lower())[:14]
     if len(base) < 3:
         base = (base + "user")[:14]
     # الاسم لوحده الأول (من غير أرقام)، ولو متاخد بس نزوّد أرقام
-    if USER_RX.fullmatch(base) and base not in us and base != APP_USER.lower():
+    if NEW_USER_RX.fullmatch(base) and base not in us and base != APP_USER.lower():
         return base
     for _ in range(40):
         n = base + str(secrets.randbelow(9000) + 1000)
-        if USER_RX.fullmatch(n) and n not in us and n != APP_USER.lower():
+        if NEW_USER_RX.fullmatch(n) and n not in us and n != APP_USER.lower():
             return n
     return "u" + secrets.token_hex(7)
 
@@ -1172,8 +1173,8 @@ def auth_register():
     if not ph:
         return jsonify(error="اكتب رقم تليفون صحيح (مثال: 01012345678)"), 400
     nm = norm_name(d.get("name"))
-    if not USER_RX.fullmatch(n):
-        return jsonify(error="الاسم 3-20 حرف إنجليزي أو أرقام أو _ . -"), 400
+    if not NEW_USER_RX.fullmatch(n):
+        return jsonify(error="الاسم 3-20 حرف إنجليزي أو أرقام بس (من غير رموز ولا مسافات)"), 400
     if n == APP_USER.lower():
         return jsonify(error="الاسم ده محجوز"), 400
     if len(p) < 6 or len(p) > 200:
@@ -1241,6 +1242,9 @@ def auth_email_verify():
     code = re.sub(r"\D", "", str(d.get("code", "")))[:6]
     if not em or len(code) != 6:
         return jsonify(error="اكتب الإيميل وكود من 6 أرقام"), 400
+    if d.get("reset") and not (6 <= len(str(d.get("password", "")).strip()) <= 200):
+        # بنفحص الباسورد قبل ما الكود يتستهلك، عشان الكود ما يضيعش بسبب باسورد قصير
+        return jsonify(error="الباسورد لازم 6 حروف على الأقل"), 400
     if rl_hit("otpv:" + ip, 30, 3600) or rl_hit("otpv-em:" + em, 15, 3600):
         return jsonify(error="محاولات كتير. جرّب بعد شوية."), 429
     k = otp_key(em)
@@ -1278,8 +1282,8 @@ def auth_email_verify():
                 return jsonify(error="التسجيل مقفول دلوقتي. كلّم الأدمن."), 403
             n = str(d.get("username", "")).strip().lower()
             if n:
-                if not USER_RX.fullmatch(n) or n == APP_USER.lower():
-                    return jsonify(error="الاسم 3-20 حرف إنجليزي أو أرقام أو _ . -"), 400
+                if not NEW_USER_RX.fullmatch(n) or n == APP_USER.lower():
+                    return jsonify(error="الاسم 3-20 حرف إنجليزي أو أرقام بس (من غير رموز ولا مسافات)"), 400
                 if n in us:
                     return jsonify(error="الاسم ده متاخد، اختار اسم تاني"), 400
             else:
@@ -2041,8 +2045,8 @@ def users_add():
     d = request.get_json(silent=True) or {}
     n = str(d.get("username", "")).strip().lower()
     p = str(d.get("password", "")).strip()
-    if not USER_RX.fullmatch(n):
-        return jsonify(error="الاسم 3-20 حرف إنجليزي أو أرقام أو _ . -"), 400
+    if not NEW_USER_RX.fullmatch(n):
+        return jsonify(error="الاسم 3-20 حرف إنجليزي أو أرقام بس (من غير رموز ولا مسافات)"), 400
     if n == APP_USER.lower():
         return jsonify(error="الاسم ده محجوز للأدمن"), 400
     if len(p) < 6:
@@ -3469,9 +3473,20 @@ def tb(key, method, path, **kw):
                          headers={"Authorization": f"Bearer {key}"},
                          timeout=20, **kw)
     try:
-        return r.json()
+        j = r.json()
+        if isinstance(j, dict):
+            j["_http"] = r.status_code
+        return j
     except ValueError:
-        return {"success": False, "detail": f"TorBox رد غير مفهوم ({r.status_code})"}
+        return {"success": False, "detail": f"TorBox رد غير مفهوم ({r.status_code})", "_http": r.status_code}
+
+
+def tb_rate_limited(resp):
+    """حد الإضافة عند TorBox: الجديد (غير المخزّن) 60 في الساعة، والمخزّن 300 في الدقيقة."""
+    if not isinstance(resp, dict):
+        return False
+    txt = (str(resp.get("detail") or "") + " " + str(resp.get("error") or "")).lower()
+    return resp.get("_http") == 429 or "rate limit" in txt or "too many" in txt or "ratelimit" in txt
 
 
 def tb_provider():
@@ -3670,12 +3685,18 @@ def torrent_flow(q, tid, file_id=None, want_zip=False, want_all=False):
     k = p["key"]
     if not tid and q:
         tid = find_existing(k, q)
-    if not tid:
+    added = False
+
+    def _tb_add():
+        nonlocal tid, added, q
         if "&tr=" not in q:
             q += TRACKERS
         add = tb(k, "POST", "/torrents/createtorrent",
                  data={"magnet": q, "seed": 1})
         if not add.get("success"):
+            if tb_rate_limited(add):
+                return jsonify(error="وصلت حد TorBox للتورنتات الجديدة (60 في الساعة). "
+                                     "اللي متخزّن عندهم بيشتغل عادي، والجديد جرّبه بعد شوية"), 429
             msg = add.get("detail") or add.get("error") or "فشل إضافة التورنت"
             return jsonify(error=msg), 400
         tid = (add.get("data") or {}).get("torrent_id")
@@ -3683,9 +3704,24 @@ def torrent_flow(q, tid, file_id=None, want_zip=False, want_all=False):
             return jsonify(
                 error="TorBox حطّ التورنت في الطابور (وصلت للحد). جرّب بعد شوية"
             ), 400
+        added = True
+        return None
+
+    if not tid:
+        bad = _tb_add()
+        if bad:
+            return bad
     raw = tb(k, "GET", "/torrents/mylist",
              params={"id": tid, "bypass_cache": "true"}).get("data")
     info = as_dict(raw)
+    if not info and not added and q and str(q).startswith("magnet:"):
+        # TorBox بيمسح الملفات بعد 30 يوم من عدم الاستخدام (إلا لو متقفلة بـAirLock): أعد رفع الماجنت مرة واحدة
+        bad = _tb_add()
+        if bad:
+            return bad
+        raw = tb(k, "GET", "/torrents/mylist",
+                 params={"id": tid, "bypass_cache": "true"}).get("data")
+        info = as_dict(raw)
     if not is_ready(info):
         return jsonify(error="جاري التجهيز...", torrent_id=tid,
                        **prog(info, p["name"])), 202
@@ -4036,6 +4072,9 @@ def ad(k, method, path, base=AD_API, **kw):
     return j.get("data") or {}
 
 
+_ad_call = ad   # اسم بديل: جوّه generic_flow المتغير ad بيشاور على الـadapter
+
+
 def ad_magnets(d):
     m = d.get("magnets")
     if isinstance(m, dict):
@@ -4065,12 +4104,22 @@ def ad_add(k, q):
     return first.get("id")
 
 
+class AdExpired(Exception):
+    """التورنت اتشال من AllDebrid أو انتهت صلاحيته: ينفع نعيد رفع الماجنت."""
+
+
+# 7 = ما نزلش في 20 دقيقة ، 10 = أخد أكتر من 72 ساعة ، 11 = اتحذف من المصدر
+AD_EXPIRED_CODES = (7, 10, 11)
+
+
 def ad_info(k, rid):
     lst = ad_magnets(ad(k, "GET", "/magnet/status", AD_API41, params={"id": rid}))
     d = lst[0] if lst else None
     if not d:
-        raise Exception("التورنت مش موجود")
+        raise AdExpired("التورنت مش موجود")
     code = int(d.get("statusCode") or 0)
+    if code in AD_EXPIRED_CODES or "expir" in str(d.get("status") or "").lower():
+        raise AdExpired(f"التورنت انتهت صلاحيته ({d.get('status') or code})")
     if code >= 5:
         raise Exception(f"التورنت فشل ({d.get('status') or code})")
     size = d.get("size") or 0
@@ -4176,7 +4225,21 @@ def generic_flow(p, q, rid, file_id=None, want_zip=False, want_all=False):
                     q += TRACKERS
                 rid = ad["add"](k, q)
         tid = f"x:{p['type']}:{p['id']}:{rid}"
-        info = ad["info"](k, rid)
+        try:
+            info = ad["info"](k, rid)
+        except AdExpired:
+            # الملفات اتشالت أو انتهت صلاحيتها: امسح القديم وأعد رفع الماجنت مرة واحدة تلقائياً
+            if not q or not str(q).startswith("magnet:"):
+                raise
+            try:
+                _ad_call(k, "GET", "/magnet/delete", params={"id": rid})
+            except Exception:
+                pass
+            if "&tr=" not in q:
+                q += TRACKERS
+            rid = ad["add"](k, q)
+            tid = f"x:{p['type']}:{p['id']}:{rid}"
+            info = ad["info"](k, rid)
     except Exception as e:
         return jsonify(error=f"{p['name']}: {e}"), 400
     if not info["ready"]:
