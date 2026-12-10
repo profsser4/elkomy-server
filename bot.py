@@ -6938,7 +6938,7 @@ def _ar_addon_id():
 
 @app.get("/addon/binds")
 def addon_binds_get():
-    streams = [{"id": a.get("id"), "name": str(a.get("name") or a.get("id"))[:40]}
+    streams = [{"id": a.get("id"), "name": str(a.get("name") or a.get("id"))[:40], "solo": is_solo(a)}
                for a in _all_addons() if a.get("stream") and not a.get("off")]
     return jsonify(binds=_ab_load(), ar=_ar_addon_id(), streams=streams)
 
