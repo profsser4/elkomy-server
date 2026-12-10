@@ -22,6 +22,20 @@ from flask_cors import CORS
 from werkzeug.security import generate_password_hash, check_password_hash
 
 app = Flask(__name__)
+
+
+@app.errorhandler(Exception)
+def _any_error(e):
+    """أي خطأ غير متوقع يرجع JSON (الواجهة بتتعامل مع JSON) بدل صفحة HTML خام."""
+    from werkzeug.exceptions import HTTPException
+    if isinstance(e, HTTPException):
+        return e                      # 404/405/... زي ما هي
+    try:
+        import traceback
+        traceback.print_exc()
+    except Exception:
+        pass
+    return jsonify(error="حصل خطأ في السيرفر، جرّب تاني بعد شوية"), 500
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024   # حد أقصى لحجم أي طلب
 CORS(app)
 
@@ -689,7 +703,7 @@ _ADMIN_PREFIXES = ("/users", "/iptv/admin", "/activity", "/ru")
 # العضو اللي لسه ما كتبش التليفون والإيميل ما يقدرش يستخدم غير المسارات دي
 _CONTACT_OK = ("/me", "/me/contact", "/me/msg", "/me/msgs", "/me/password")
 _ADMIN_WRITE = ("/settings", "/imdbfix", "/providers", "/home/layout")
-_ADMIN_ANY = ("/home/dub-refresh", "/providers", "/providers/export", "/play/diag", "/play/reports", "/subs/debug")
+_ADMIN_ANY = ("/home/dub-refresh", "/providers", "/providers/export", "/play/diag", "/play/reports", "/subs/debug", "/wsm/debug")
 # مسارات ستريميو بتغيّر إعداد مشترك للموقع كله (حساب + إضافات + مفاتيح مزوّدين): للأدمن بس
 _ADMIN_POST_EXACT = ("/stremio/login", "/stremio/sync", "/stremio/logout", "/stremio/addon", "/addon/bind")
 
