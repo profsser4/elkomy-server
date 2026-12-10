@@ -6907,7 +6907,8 @@ def _ab_load():
 def _all_addons():
     """إضافات المصدرين (Stremio + Nuvio) مع بعض، من غير تكرار"""
     out, seen = [], set()
-    for src in ("stremio", "nuvio"):
+    _cur = st_src()
+    for src in sorted(("stremio", "nuvio"), key=lambda s_: s_ != _cur):   # المصدر اللي شغال عليه الأول (ترتيبك)
         try:
             for a in st_load(src)["addons"]:
                 if a.get("id") not in seen:
