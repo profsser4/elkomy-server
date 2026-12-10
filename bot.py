@@ -6754,7 +6754,7 @@ def st_streams():
         _ck = (aid_req, typ, imdb or "", tmdb, s, e, bool(is_admin))
         with _ST_CACHE_LOCK:
             _hit = _ST_CACHE.get(_ck)
-        if _hit and time.time() - _hit[0] < 1800:
+        if _hit and time.time() - _hit[0] < 600:
             return jsonify(results=_hit[1], notes=[])
 
     def usable(a):
@@ -7036,6 +7036,11 @@ def st_resolve():
                 if code in (401, 403, 451) and (g.role == "admin" or not (_url_has_secret(cur) or _url_has_secret(url))):
                     return jsonify(url=cur, probe_failed=code)
                 msg = f"المصدر رد {code}"
+                if code in (404, 410):
+                    # اللينك مات عند سيرفر الفيديو: نمسح كاش نتايج الإضافات عشان "حاول تاني" يجيب لينك جديد مش نفس الميت
+                    with _ST_CACHE_LOCK:
+                        _ST_CACHE.clear()
+                    msg += " (اللينك انتهى أو الملف اتشال — اضغط حاول تاني أو غيّر النسخة)"
                 if g.role == "admin" and body.strip():
                     tm = re.search(r"<title>(.*?)</title>", body, re.I | re.S)
                     if tm:
