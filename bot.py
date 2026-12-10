@@ -6153,6 +6153,7 @@ def st_import(d):
         "type": "AddonCollectionGet", "authKey": d["authKey"], "update": True})
     ign = set(d.get("ignored", []))
     added = keys = 0
+    order = []
     for a in (col or {}).get("addons", []):
         u = a.get("transportUrl") or ""
         if not u.startswith(("http://", "https://")):
@@ -6160,6 +6161,7 @@ def st_import(d):
         base = st_base(u)
         if base in ign:
             continue
+        order.append(base)
         man = a.get("manifest") or {}
         if not man:
             try:
@@ -6169,6 +6171,12 @@ def st_import(d):
         if st_add(d, base, man):
             added += 1
         keys += st_import_keys(base)
+    # ترتيب الإضافات عندنا = ترتيب حساب Stremio (اللي مش في الحساب، زي المضاف يدوي، بيفضل بعدهم بترتيبه)
+    try:
+        pos = {b: i for i, b in enumerate(order)}
+        d["addons"].sort(key=lambda x: pos.get(x.get("base"), len(pos) + 1))
+    except Exception:
+        pass
     return added, keys
 
 
