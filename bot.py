@@ -6479,6 +6479,14 @@ def _refs_compact():
 
 
 def ref_for(url):
+    # ref بدون حالة: الرابط نفسه مشفّر وموقّع جوه الـref، فيفضل شغال حتى لو السيرفر اتعمله restart
+    # أو الـref اتشال من الذاكرة (على Vercel كل instance ليه ذاكرة لوحده). استكمال المشاهدة بيعتمد عليه.
+    try:
+        tok = _b64e(_px_enc(json.dumps({"u": url}, separators=(",", ":")).encode()))
+        if len(tok) <= 3000:
+            return "s" + tok + "." + sign("rf|" + tok)[:24]
+    except Exception:
+        pass
     rid = uuid.uuid4().hex[:16]
     with REF_LOCK:
         REFS[rid] = url
@@ -6495,6 +6503,17 @@ def ref_for(url):
 
 
 def ref_get(rid):
+    rid = str(rid or "")
+    if rid[:1] == "s" and "." in rid:
+        tok, _, sg = rid[1:].rpartition(".")
+        try:
+            if hmac.compare_digest(sign("rf|" + tok)[:24], sg):
+                u = json.loads(_px_dec(_b64d(tok)).decode()).get("u")
+                if isinstance(u, str) and u:
+                    return u
+        except Exception:
+            pass
+        return None
     url = REFS.get(rid)
     if url:
         return url
