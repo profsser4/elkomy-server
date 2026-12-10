@@ -7022,6 +7022,10 @@ def st_resolve():
                         # السيرفر مش قادر يمرّر الملف (AllDebrid رافض IP السيرفر) والجهاز ممنوع ياخد رابط فيه مفتاح
                         return jsonify(error="النسخة دي مش بتشتغل على الأعضاء، اختار «🔁 غيّر النسخة» (نسخة تانية)"), 409
                     return jsonify(url=cur, probe_failed=code)
+                # موقع الفيديو بيرفض IP السيرفر (403/401/451) لكنه غالبًا بيقبل الجهاز: نسيب الجهاز يفتح الرابط بنفسه.
+                # ده بس لو الرابط مفيهوش أي مفتاح/سر (العضو عمره ما ياخد رابط فيه سر)
+                if code in (401, 403, 451) and (g.role == "admin" or not (_url_has_secret(cur) or _url_has_secret(url))):
+                    return jsonify(url=cur, probe_failed=code)
                 msg = f"المصدر رد {code}"
                 if g.role == "admin" and body.strip():
                     tm = re.search(r"<title>(.*?)</title>", body, re.I | re.S)
