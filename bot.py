@@ -5993,6 +5993,52 @@ def parse_size(text):
         return 0
 
 
+
+def _probe_size(url, hdrs=None):
+    """مساحة ملف الإضافة لما الإضافة ماقالتهاش: Content-Length للرابط المباشر، أو تقدير من m3u8 (البت ريت × المدة). بترجّع (bytes, تقريبي?)"""
+    try:
+        if not _public_url(url):
+            return 0, False
+        h = {"User-Agent": "Mozilla/5.0"}
+        h.update(hdrs or {})
+        if ".m3u8" in url.lower().split("?")[0]:
+            def get(u):
+                with _guard_net():
+                    r = requests.get(u, timeout=5, headers=h, stream=True)
+                    try:
+                        if r.status_code != 200:
+                            return ""
+                        return r.raw.read(300000, decode_content=True).decode("utf-8", "ignore")
+                    finally:
+                        r.close()
+            txt = get(url)
+            if "#EXT-X-STREAM-INF" in txt:
+                best, bw, lines = None, 0, txt.splitlines()
+                for i, ln in enumerate(lines):
+                    m = re.search(r"BANDWIDTH=(\d+)", ln)
+                    if ln.startswith("#EXT-X-STREAM-INF") and m and i + 1 < len(lines) and int(m.group(1)) > bw:
+                        bw, best = int(m.group(1)), lines[i + 1].strip()
+                if not best:
+                    return 0, False
+                txt = get(urljoin(url, best))
+            else:
+                bw = 0
+                m = re.search(r"AVERAGE-BANDWIDTH=(\d+)|BANDWIDTH=(\d+)", txt)
+                if m:
+                    bw = int(m.group(1) or m.group(2))
+            dur = sum(float(x) for x in re.findall(r"#EXTINF:([\d.]+)", txt))
+            if bw and dur > 60:
+                return int(bw / 8 * dur), True
+            return 0, False
+        with _guard_net():
+            r = requests.head(url, timeout=5, headers=h, allow_redirects=True)
+        n = int(r.headers.get("Content-Length") or 0)
+        if r.status_code < 400 and n > 5_000_000:
+            return n, False
+    except Exception:
+        pass
+    return 0, False
+
 _ST_SRC = [0.0, "stremio"]
 
 
@@ -6845,7 +6891,23 @@ def st_streams():
                     "direct": "",
                     "ref": ref_for(direct) if direct else "",
                     "cached": bool(direct),
+                    "_u": direct,
+                    "_hd": (bh.get("proxyHeaders") or {}).get("request") or {},
                 })
+            # مساحة ناقصة (زي HLS/Auto): نجيبها من الرابط نفسه أو نقدّرها، بالتوازي ومن غير ما نبطّأ الباقي
+            _need = [o_ for o_ in out if not o_["size"] and o_.get("_u")][:8]
+            if _need:
+                try:
+                    with ThreadPoolExecutor(max_workers=6) as ex_:
+                        for o_, (sz_, est_) in zip(_need, ex_.map(lambda q_: _probe_size(q_["_u"], q_["_hd"]), _need, timeout=9)):
+                            if sz_:
+                                o_["size"] = sz_
+                                o_["size_est"] = est_
+                except Exception:
+                    pass
+            for o_ in out:
+                o_.pop("_u", None)
+                o_.pop("_hd", None)
             return out, (None if out else f"{a['name']}: رد فاضي (0 نتيجة)")
         except Exception as ex:
             return [], f"{a['name']}: {short_err(ex)}"
