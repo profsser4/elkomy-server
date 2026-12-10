@@ -12354,7 +12354,7 @@ def _mu_post(path, data, timeout=60):
 
 
 def _mu_hosts_pref():
-    return [w.strip().lower() for w in os.environ.get("MU_HOSTS", "1fichier,ddownload,rapidgator").split(",") if w.strip()]
+    return [w.strip().lower() for w in os.environ.get("MU_HOSTS", "1fichier,mega,ddownload,rapidgator").split(",") if w.strip()]
 
 
 def _mu_host_names():
@@ -12436,8 +12436,8 @@ def _mu_links(res):
             st = str(h.get("validity") or h.get("status") or h.get("valid") or "").lower()
             bad = any(x in st for x in ("invalid", "dead", "not_found", "error", "false"))
         url = _mu_clean(url)
-        if url.startswith("http") and not bad:
-            out.append((name, url))
+        if url.startswith("http") and not bad and "multiup.io" not in urlparse(url).netloc.lower():
+            out.append((name, url))     # رابط الموقع الفعلي بس، مش صفحة مرايا MultiUp
     return out
 
 
@@ -12453,7 +12453,7 @@ def _mu_pick(ls, link):
         best = next((u for n, u in sup if w in n.lower() or w in u.lower()), None)
         if best:
             break
-    best = best or (sup[0][1] if sup else link)
+    best = best or (sup[0][1] if sup else "")      # مفيش رابط حقيقي = مفيش نهائي (مش صفحة MultiUp)
     alts = [{"h": str(n)[:30], "u": u} for n, u in sup if u != best][:8]
     return best, alts
 
@@ -12525,6 +12525,8 @@ def _mu_call(p, ep, body):
             return {}                                   # لسه بيتسحب/بيترفع
         ls = _mu_links(res) or _mu_scrape(link)
         best, alts = _mu_pick(ls, link)
+        if not best:
+            return {}                                   # المرايا لسه ما طلعتش: نستنى ونسأل تاني بدل ما نسلّم صفحة MultiUp
         return {"execution_date": int(time.time()), "result": [{"status": "OK", "download_link": best, "mu": link, "alts": alts}]}
     raise MuError("MultiUp: عملية مش مدعومة: " + ep)
 
