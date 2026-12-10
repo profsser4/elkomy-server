@@ -705,7 +705,7 @@ _CONTACT_OK = ("/me", "/me/contact", "/me/msg", "/me/msgs", "/me/password")
 _ADMIN_WRITE = ("/settings", "/imdbfix", "/providers", "/home/layout")
 _ADMIN_ANY = ("/home/dub-refresh", "/providers", "/providers/export", "/play/diag", "/play/reports", "/subs/debug", "/wsm/debug")
 # مسارات ستريميو بتغيّر إعداد مشترك للموقع كله (حساب + إضافات + مفاتيح مزوّدين): للأدمن بس
-_ADMIN_POST_EXACT = ("/stremio/login", "/stremio/sync", "/stremio/logout", "/stremio/addon", "/addon/bind")
+_ADMIN_POST_EXACT = ("/stremio/login", "/stremio/sync", "/stremio/logout", "/stremio/addon", "/addon/bind", "/skip")
 
 
 def needs_admin(path, method):
@@ -12530,6 +12530,55 @@ def _mu_call(p, ep, body):
         return {"execution_date": int(time.time()), "result": [{"status": "OK", "download_link": best, "mu": link, "alts": alts}]}
     raise MuError("MultiUp: عملية مش مدعومة: " + ep)
 
+
+
+# ============================================================
+# تخطّي المقدمة / النهاية: الأدمن بيحدد أوقات كل مسلسل، وأي عضو بيشوف زرار التخطّي
+#   is/ie = بداية/نهاية المقدمة (ثواني)، out = كام ثانية قبل آخر الحلقة بتبدأ النهاية (التتر)
+# ============================================================
+SKIP_FILE = os.path.join(DATA_DIR, "skips.json")
+_SKIP_LOCK = threading.Lock()
+_SKIP_KEY = re.compile(r"^[a-z]{2,6}:\d{1,12}$")
+
+
+def _skip_all():
+    try:
+        d = store_load(SKIP_FILE)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+@app.get("/skip/<key>")
+def skip_get(key):
+    if not _SKIP_KEY.match(key):
+        return jsonify({})
+    return jsonify(_skip_all().get(key) or {})
+
+
+@app.post("/skip")
+def skip_set():
+    d = request.get_json(silent=True) or {}
+    key = str(d.get("key") or "")
+    if not _SKIP_KEY.match(key):
+        return jsonify(ok=False, error="مفتاح غلط"), 400
+    def num(x):
+        try:
+            n = float(x)
+        except Exception:
+            return 0
+        return round(n, 1) if 0 <= n <= 86400 else 0
+    rec = {"is": num(d.get("is")), "ie": num(d.get("ie")), "out": num(d.get("out"))}
+    if rec["ie"] and rec["ie"] <= rec["is"]:
+        return jsonify(ok=False, error="نهاية المقدمة لازم تكون بعد بدايتها"), 400
+    with _SKIP_LOCK:
+        al = _skip_all()
+        if any(rec.values()):
+            al[key] = rec
+        else:
+            al.pop(key, None)
+        store_save(SKIP_FILE, al)
+    return jsonify(ok=True, **rec)
 
 @app.get("/ru/multiup")
 def ru_multiup_get():
