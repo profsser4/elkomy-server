@@ -13815,6 +13815,71 @@ def ru_sync():
         return jsonify(ok=False, error=str(e)), 502
 
 
+
+_RU_LIVE = {}
+
+
+def _ru_live_job(j):
+    """حالة لحظية لطلب رفع ريموت شغّال: بيترجّع dict صغير للعرض (الاسم، المدة، الحالة، النسبة/الحجم لو متاحين)."""
+    now = time.time()
+    jid = str(j.get("id") or "")
+    items = j.get("items") or []
+    nm = ""
+    if items:
+        it = items[0]
+        nm = str((it.get("name") or it.get("n") or it.get("filename") or "") if isinstance(it, dict) else it)[:120]
+    out = {"name": nm, "age": max(0, int(now - int(j.get("t") or now))), "n": len(items) or 1}
+    if jid.startswith("mega:"):
+        st = _MEGA_RUN.get(jid)
+        out["host"] = "Mega"
+        if st:
+            sz = int(st.get("size") or 0)
+            dn = int(st.get("done") or 0)
+            out.update(state="بيترفع على Mega", name=st.get("name") or nm, pct=int(100 * dn / sz) if sz else 0,
+                       done_mb=round(dn / 1048576), size_mb=round(sz / 1048576), left_mb=max(0, round((sz - dn) / 1048576)))
+        else:
+            out["state"] = "في الطابور"
+        return out
+    p = _ru_acc(j.get("acc"))
+    if p and p.get("type") == "multiup":
+        out["host"] = "MultiUp"
+        c = _RU_LIVE.get(jid)
+        if not c or now - c[0] > 20:                       # نسأل MultiUp كل 20 ثانية بس مهما كانت الصفحة بتتحدّث
+            info = {}
+            try:
+                link = jid
+                if link.startswith("pending:"):
+                    link = _mu_find(link.split(":", 2)[2] if link.count(":") >= 2 else nm)
+                if link:
+                    info = _mu_post("check-file", {"link": link}, 25)
+                else:
+                    info = {"status": "waiting"}
+            except Exception as e:
+                info = {"status": "error", "err": str(e)[:120]}
+            c = _RU_LIVE[jid] = (now, info)
+        info = c[1]
+        st = str(info.get("status") or "").lower()
+        hs = info.get("hosts")
+        hv = list(hs.values()) if isinstance(hs, dict) else (hs if isinstance(hs, list) else [])
+        ok = sum(1 for h in hv if isinstance(h, dict) and str(h.get("status") or h.get("validity") or "").lower() in ("valid", "ok", "completed", "success", "uploaded"))
+        txt = {"completed": "MultiUp خلّص السحب والرفع", "waiting": "MultiUp بيسحب الملف من المصدر", "error": "تعذّر فحص الحالة"}.get(st)
+        out["state"] = txt or ("MultiUp: " + (st or "بيسحب الملف"))
+        if hv:
+            out["hosts"] = [ok, len(hv)]
+        try:
+            sz = int(info.get("size") or info.get("file_size") or 0)
+        except Exception:
+            sz = 0
+        if sz:
+            out["size_mb"] = round(sz / 1048576)
+        if info.get("err"):
+            out["err"] = info["err"]
+        return out
+    out["host"] = "1fichier"
+    out["state"] = "1fichier بيسحب الملف من المصدر"
+    return out
+
+
 @app.get("/ru/links")
 def ru_links():
     key = str(request.args.get("key", ""))[:60]
@@ -13835,7 +13900,14 @@ def ru_links():
             sz = int(st_.get("size") or 0)
             prog = {"name": st_.get("name") or "", "pct": int(100 * int(st_.get("done") or 0) / sz) if sz else 0,
                     "mb": round(int(st_.get("done") or 0) / 1048576)}
-    return jsonify(ok=True, files=files, pending=pend, queued=qn, errs=errs[:3], cool=_fi_cool_left(), prog=prog, watch=({"on": bool(w.get("on")), "n": len(w.get("seen") or [])} if w else None))
+    live = []
+    for j in (data.get("jobs") or []):
+        if j.get("key") == key and not j.get("done"):
+            try:
+                live.append(_ru_live_job(j))
+            except Exception:
+                pass
+    return jsonify(ok=True, files=files, pending=pend, queued=qn, errs=errs[:3], cool=_fi_cool_left(), prog=prog, live=live[:6], watch=({"on": bool(w.get("on")), "n": len(w.get("seen") or [])} if w else None))
 
 
 @app.post("/ru/mirrors")
