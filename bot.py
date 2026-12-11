@@ -1444,7 +1444,12 @@ def sec_headers(resp):
 # ===================== تعتيم روابط المشاهدة/التحميل للأعضاء =====================
 # الأدمن بيشوف الروابط الأصلية. العضو بياخد رابط على سيرفرك (/px/...) والسيرفر هو اللي بيجيب الملف.
 # HIDE_HOSTS=0 في Variables بيوقّف التعتيم (لو السيرفر ما بيستحملش بث الفيديو).
-HIDE_HOSTS = os.environ.get("HIDE_HOSTS", "1").strip() not in ("0", "false", "no")
+# HIDE_HOSTS: smart (الافتراضي) = الفيديو يروح مباشر من المزوّد (من غير ما يعدّي على السيرفر ويستهلك بيانات Vercel)،
+# ومانعمل بروكسي /px غير للرابط اللي فيه مفتاح/باسورد سري. 1 = بروكسي لكل الروابط (القديم). 0 = من غير بروكسي خالص.
+# أسماء الحسابات ومفاتيح الـAPI بتفضل مخفية في كل الأوضاع (_hide_accounts + leak_guard).
+_HIDE_MODE = os.environ.get("HIDE_HOSTS", "smart").strip().lower()
+HIDE_HOSTS = _HIDE_MODE not in ("0", "false", "no")
+HIDE_ALL = _HIDE_MODE in ("1", "true", "yes", "all")
 PX_TTL = 8 * 3600
 _PX_KEYS = ("direct_link", "url", "hls", "link", "stream", "direct")
 _PX_PATHS = ("/generate", "/tb/stream", "/stremio/resolve", "/play/")
@@ -1497,7 +1502,12 @@ def _px_rewrite(o):
             if k in _PX_KEYS and isinstance(v, str) and re.match(r"https?://", v, re.I):
                 h = urlparse(v).netloc.lower()
                 if h and h not in mine and "/px/" not in v:
-                    o[k] = px_make(v)
+                    if HIDE_ALL:
+                        o[k] = px_make(v)
+                    else:                                   # smart: بروكسي بس لو الرابط شايل سر
+                        _dv = unquote(v)
+                        if any(s_ in v or s_ in _dv for s_ in _secret_keys_cached()):
+                            o[k] = px_make(v)
             else:
                 _px_rewrite(v)
     elif isinstance(o, list):
