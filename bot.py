@@ -699,7 +699,7 @@ def read_token(tok):
     return read_token_ex(tok)[0]
 
 
-_ADMIN_PREFIXES = ("/users", "/iptv/admin", "/activity", "/ru")
+_ADMIN_PREFIXES = ("/users", "/iptv/admin", "/activity", "/ru", "/saadmin")
 # العضو اللي لسه ما كتبش التليفون والإيميل ما يقدرش يستخدم غير المسارات دي
 _CONTACT_OK = ("/me", "/me/contact", "/me/msg", "/me/msgs", "/me/password")
 _ADMIN_WRITE = ("/settings", "/imdbfix", "/providers", "/home/layout")
@@ -724,7 +724,7 @@ def needs_admin(path, method):
 @app.before_request
 def guard():
     open_paths = ("/", "/auth", "/ud/beacon", "/appver")
-    if request.method == "OPTIONS" or request.path in open_paths or request.path.startswith(("/subx/", "/auth/", "/px/", "/cron/", "/subs/diag")):
+    if request.method == "OPTIONS" or request.path in open_paths or request.path.startswith(("/subx/", "/auth/", "/px/", "/cron/", "/subs/diag", "/sa/")):
         return None
     who, why, _rec, _sid = read_token_ex(request.headers.get("X-Token", ""))
     if not who:
@@ -14768,3 +14768,461 @@ try:
     ai_editor.init(app, store_load, store_save, DATA_DIR, KV_ON)
 except Exception as _e:
     print("ai_editor مش شغّال:", _e)
+
+
+# ===================== إضافة Stremio خاصة بالمشتركين (/sa/) =====================
+# كل عضو مميّز ياخد رابط إضافة خاص بيه: https://<سيرفرك>/sa/<توكن>/manifest.json
+# يثبّته في Stremio مرة واحدة، وبعدها أي فيلم/مسلسل يفتحه يلاقي نسخ شغالة من مصادرك (نفس نتايج الموقع).
+# - التوكن مشتق من اسم العضو + رقم نسخة (sav) بالتوقيع السري بتاعك، مفيش تخزين.
+# - بيتفحص في كل طلب: العضو موجود، مش موقوف، اشتراكه مميّز ساري، ومش مقفول عليه المشاهدة.
+# - حماية من مشاركة الرابط: أكتر من SA_MAX_IPS عناوين مختلفة في 24 ساعة بتقفل الرابط مؤقتاً.
+# - الفيديو: الرابط بيتحل وقت التشغيل، وبيروح مباشر من المزوّد، إلا لو فيه مفتاح سري فبيعدّي /px.
+SA_MAX_IPS = int(os.environ.get("SA_MAX_IPS", "3"))
+_SA_IPS = {}
+_SA_LOCK = threading.Lock()
+
+
+def _sa_mac(user, ver):
+    return sign("sa|%s|%s" % (user, ver))[:32]
+
+
+def sa_token(user, ver=0):
+    u = base64.urlsafe_b64encode(user.encode()).decode().rstrip("=")
+    return u + "." + _sa_mac(user, ver)
+
+
+SA_LINKS_FILE = os.path.join(DATA_DIR, "sa_links.json")
+_SA_FLOCK = threading.Lock()
+
+
+def _sa_links():
+    try:
+        d = store_load(SA_LINKS_FILE)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _sa_lmac(lid):
+    return sign("sa2|%s" % lid)[:32]
+
+
+def sa_link_token(lid):
+    return "~%s.%s" % (lid, _sa_lmac(lid))
+
+
+def sa_auth(tk):
+    """بيرجّع dict فيه user/role/key/max لو الرابط سليم والاشتراك ساري، وإلا None.
+    نوعين روابط: (1) الرابط الشخصي للعضو (اسمه+نسخة)، (2) رابط بيعمله الأدمن (~id) بحد أجهزة ومدة وإيقاف مستقل."""
+    tk = str(tk)
+    if tk.startswith("~"):
+        try:
+            lid, mac = tk[1:].rsplit(".", 1)
+        except ValueError:
+            return None
+        if not re.fullmatch(r"[a-z0-9]{6,16}", lid) or not hmac.compare_digest(mac.encode(), _sa_lmac(lid).encode()):
+            return None
+        L = _sa_links().get(lid)
+        if not L or L.get("off"):
+            return None
+        until = float(L.get("until") or 0)
+        if until and until < time.time():
+            return None
+        u = str(L.get("user") or "").lower()
+        if u:                                   # مربوط بعضو: اشتراكه لازم يكون ساري
+            rec = users_load().get(u)
+            if not rec or rec.get("susp") or plan_of(rec)["state"] != "premium":
+                return None
+        return {"user": u or ("guest-" + lid), "role": "member", "key": "L:" + lid, "max": int(L.get("max") or 0), "link": lid}
+    try:
+        b64, mac = tk.rsplit(".", 1)
+        user = base64.urlsafe_b64decode(b64 + "=" * (-len(b64) % 4)).decode().lower()
+    except Exception:
+        return None
+    if ADMIN_OK and user == APP_USER.lower():
+        if hmac.compare_digest(mac.encode(), _sa_mac(user, 0).encode()):
+            return {"user": user, "role": "admin", "key": "", "max": -1}
+        return None
+    rec = users_load().get(user)
+    if not rec:
+        return None
+    try:
+        ver = int(rec.get("sav", 0) or 0)
+    except (TypeError, ValueError):
+        ver = 0
+    if not hmac.compare_digest(mac.encode(), _sa_mac(user, ver).encode()):
+        return None
+    if rec.get("susp"):
+        return None
+    if plan_of(rec)["state"] != "premium":
+        return None
+    try:
+        if lock_of(user)[0] >= 2:
+            return None
+    except Exception:
+        pass
+    try:
+        mx = int(rec.get("sa_max", 0) or 0)
+    except (TypeError, ValueError):
+        mx = 0
+    return {"user": user, "role": "member", "key": "U:" + user, "max": mx}
+
+
+def _sa_ip_ok(a):
+    """حد الأجهزة (عناوين IP مختلفة خلال 24 ساعة). max: 0 = الافتراضي (SA_MAX_IPS)، -1 = من غير حد، رقم = الحد."""
+    mx = a.get("max", 0)
+    mx = SA_MAX_IPS if mx == 0 else mx
+    if mx < 0 or not a.get("key"):
+        return True
+    ip, now, key = client_ip(), time.time(), a["key"]
+    with _SA_LOCK:
+        d = _SA_IPS.setdefault(key, {})
+        for k in [k for k, t in d.items() if now - t > 86400]:
+            d.pop(k, None)
+        if ip not in d and len(d) >= mx:
+            return False
+        d[ip] = now
+        if len(_SA_IPS) > 5000:
+            _SA_IPS.clear()
+    return True
+
+
+def _sa_resp(obj, code=200):
+    r = jsonify(obj)
+    r.status_code = code
+    r.headers["Access-Control-Allow-Origin"] = "*"
+    r.headers["Cache-Control"] = "no-store"
+    return r
+
+
+def _sa_deny():
+    return _sa_resp({"error": "رابط الإضافة مش شغال: الاشتراك منتهي أو الرابط اتغيّر. افتح الموقع واجلب الرابط الجديد."}, 403)
+
+
+@app.get("/sa/<tk>/manifest.json")
+def sa_manifest(tk):
+    a = sa_auth(tk)
+    if not a:
+        return _sa_deny()
+    return _sa_resp({
+        "id": "com.torflix.private",
+        "version": "1.0.0",
+        "name": "TorFlix",
+        "description": "نسخ شغالة من مصادر TorFlix (للمشتركين)",
+        "resources": ["stream"],
+        "types": ["movie", "series"],
+        "idPrefixes": ["tt"],
+        "catalogs": [],
+        "behaviorHints": {"configurable": False, "configurationRequired": False},
+    })
+
+
+def _sa_hsize(n):
+    try:
+        n = float(n)
+    except (TypeError, ValueError):
+        return ""
+    if n <= 0:
+        return ""
+    for u in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or u == "TB":
+            return ("%.1f %s" % (n, u)) if u in ("GB", "TB") else ("%d %s" % (n, u))
+        n /= 1024.0
+
+
+def _sa_quality(t):
+    t = str(t or "").lower()
+    for rx, lab, rank in ((r"2160|4k|uhd", "4K", 4), (r"1080", "1080p", 3), (r"720", "720p", 2), (r"480|360", "SD", 1)):
+        if re.search(rx, t):
+            return lab, rank
+    return "", 0
+
+
+def _sa_collect(user, role, typ, imdb, s, e):
+    """نفس نتايج الموقع (st_streams) بس مختصرة للإضافة. العضو مايشوفش الروابط الأصلية."""
+    kind_tv = (typ == "series")
+    q = {"type": "tv" if kind_tv else "movie", "imdb": imdb}
+    if kind_tv and s and e:
+        q["s"], q["e"] = s, e
+    # لو الأدمن مربوط العمل ده بإضافة معينة (عربي مثلاً) نستخدمها زي الموقع
+    try:
+        r = tmdb_get("/find/%s" % imdb, external_source="imdb_id") or {}
+        lst = (r.get("tv_results") if kind_tv else r.get("movie_results")) or []
+        if lst:
+            tid = str(lst[0]["id"])
+            q["tmdb"] = tid
+            b = _ab_load().get(("tv:" if kind_tv else "movie:") + tid)
+            if isinstance(b, dict) and b.get("aid"):
+                q["aid"], q["mid"] = str(b["aid"]), str(b.get("mid") or "")
+    except Exception:
+        pass
+    with app.test_request_context("/stremio/streams", query_string=q):
+        g.role, g.user = role, user
+        resp = st_streams()
+    if isinstance(resp, tuple):
+        resp = resp[0]
+    try:
+        data = resp.get_json() or {}
+    except Exception:
+        data = {}
+    return data.get("results") or []
+
+
+@app.get("/sa/<tk>/stream/<typ>/<path:vid>")
+def sa_stream(tk, typ, vid):
+    a = sa_auth(tk)
+    if not a:
+        return _sa_deny()
+    user, role = a["user"], a["role"]
+    if role != "admin" and not _sa_ip_ok(a):
+        return _sa_resp({"streams": [{"name": "TorFlix", "description": "⛔ الرابط مستخدم على أجهزة كتير. افتح الموقع واجلب رابط جديد.",
+                                      "externalUrl": _public_base()}]})
+    vid = re.sub(r"\.json$", "", vid)
+    m = re.fullmatch(r"(tt\d{1,10})(?::(\d{1,3}):(\d{1,4}))?", vid)
+    if typ not in ("movie", "series") or not m:
+        return _sa_resp({"streams": []})
+    imdb, s, e = m.group(1), m.group(2) or "", m.group(3) or ""
+    try:
+        items = _sa_collect(user, role, typ, imdb, s, e)
+    except Exception as ex:
+        print("[sa] collect failed:", short_err(ex), flush=True)
+        items = []
+    base = _public_base()
+    rows = []
+    for it in items:
+        ref = it.get("ref")
+        if not ref:
+            continue                 # نسخ التورنت اللي لسه محتاجة سحب مش بتظهر في الإضافة (نسخ جاهزة بس)
+        lab, rank = _sa_quality(it.get("title"))
+        prio = 1 if (it.get("dub") or it.get("eg")) else 0
+        rows.append((prio, rank, int(it.get("size") or 0), lab, it))
+    rows.sort(key=lambda r: (r[0], r[1], r[2]), reverse=True)
+    streams = []
+    for prio, rank, size, lab, it in rows[:15]:
+        tag = " ".join(x for x in ("🇪🇬 دوبلاج" if prio else "", lab) if x) or "نسخة"
+        desc = "\n".join(x for x in (str(it.get("title") or "")[:110], "💾 " + _sa_hsize(size) if size else "") if x)
+        streams.append({
+            "name": "TorFlix\n" + tag,
+            "description": desc,
+            "url": "%s/sa/%s/p/%s/video.mp4" % (base, tk, it["ref"]),
+            "behaviorHints": {"bingeGroup": "torflix-" + (lab or "x")},
+        })
+    return _sa_resp({"streams": streams})
+
+
+def _sa_follow(url):
+    """نتتبّع الـredirects (زي /stremio/resolve) لحد الرابط النهائي، من غير ما نحمّل الفيديو"""
+    cur = url
+    for _ in range(6):
+        if not _public_url(cur):
+            return None, "private"
+        with _guard_net():
+            r = requests.get(cur, allow_redirects=False, stream=True, timeout=20,
+                             headers={"User-Agent": "Mozilla/5.0"})
+        loc, code = r.headers.get("Location"), r.status_code
+        r.close()
+        if code in (301, 302, 303, 307, 308) and loc:
+            cur = urljoin(cur, loc)
+            continue
+        return cur, code
+    return cur, 0
+
+
+@app.route("/sa/<tk>/p/<ref>/<path:fname>", methods=["GET", "HEAD"])
+def sa_play(tk, ref, fname):
+    a = sa_auth(tk)
+    if not a:
+        return _sa_deny()
+    user, role = a["user"], a["role"]
+    if role != "admin" and not _sa_ip_ok(a):
+        return Response("⛔ الرابط مستخدم على أجهزة كتير", 429)
+    url = ref_get(ref)
+    if not url:
+        return Response("الرابط انتهى، افتح الفيلم تاني من Stremio", 404)
+    try:
+        cur, code = _sa_follow(url)
+    except Exception as ex:
+        return Response("فشل تجهيز الرابط: " + short_err(ex), 502)
+    if not cur:
+        return Response("المصدر مش متاح", 502)
+    secret = _url_has_secret(cur) or _url_has_secret(url)
+    if isinstance(code, int) and code >= 400 and not (code in (401, 403, 451) and not secret) \
+            and not (code >= 500 and "alldebrid" in cur.lower() and not secret):
+        return Response("المصدر رد %s، جرّب نسخة تانية" % code, 502)
+    try:
+        act_log(user, "stremio-addon", fname, 0, "Stremio")
+    except Exception:
+        pass
+    target = px_make(cur) if secret else cur      # فيه سر = بروكسي، غير كده الجهاز يجيب من المزوّد مباشرة
+    r = Response("", 302, {"Location": target})
+    r.headers["Cache-Control"] = "no-store"
+    r.headers["Access-Control-Allow-Origin"] = "*"
+    return r
+
+
+@app.get("/myaddon/link")
+def myaddon_link():
+    """الرابط الشخصي للعضو (للزرار في الموقع)"""
+    if g.role == "admin":
+        user, ver = APP_USER.lower(), 0
+    else:
+        rec = users_load().get(g.user) or {}
+        if plan_of(rec)["state"] != "premium":
+            return jsonify(error="الإضافة للمشتركين المميّزين بس."), 403
+        user = g.user
+        try:
+            ver = int(rec.get("sav", 0) or 0)
+        except (TypeError, ValueError):
+            ver = 0
+    tk = sa_token(user, ver)
+    base = _public_base()
+    http = "%s/sa/%s/manifest.json" % (base, tk)
+    return jsonify(url=http, stremio="stremio://" + http.split("://", 1)[1], max_devices=SA_MAX_IPS)
+
+
+@app.post("/myaddon/reset")
+def myaddon_reset():
+    """العضو يغيّر رابطه (لو اتسرّب): الرابط القديم بيموت"""
+    if g.role == "admin":
+        return jsonify(error="الأدمن رابطه ثابت (غيّر كلمة السر لو اتسرّب)."), 400
+    us = users_load()
+    rec = us.get(g.user)
+    if not rec:
+        return jsonify(error="مش موجود"), 404
+    rec["sav"] = int(rec.get("sav", 0) or 0) + 1
+    users_save(us)
+    with _SA_LOCK:
+        _SA_IPS.pop("U:" + g.user, None)
+    return myaddon_link()
+
+
+# ---------------- تحكم الأدمن في روابط Stremio (/saadmin/*) ----------------
+# حد الأجهزة لكل عضو (sa_max): 0 = الافتراضي (SA_MAX_IPS)، -1 = من غير حد، رقم = الحد.
+# روابط الأدمن: كل رابط له اسم + حد أجهزة + مدة (اختياري) + عضو مربوط بيه (اختياري) + إيقاف/مسح.
+def _sa_link_view(lid, L, base):
+    tk = sa_link_token(lid)
+    http = "%s/sa/%s/manifest.json" % (base, tk)
+    with _SA_LOCK:
+        n = len(_SA_IPS.get("L:" + lid, {}))
+    return {"id": lid, "label": L.get("label", ""), "user": L.get("user", ""), "max": int(L.get("max") or 0),
+            "until": int(L.get("until") or 0), "off": bool(L.get("off")), "created": int(L.get("created") or 0),
+            "ips": n, "url": http, "stremio": "stremio://" + http.split("://", 1)[1]}
+
+
+def _sa_int(v, lo, hi, dflt=0):
+    try:
+        return max(lo, min(hi, int(v)))
+    except (TypeError, ValueError):
+        return dflt
+
+
+@app.get("/saadmin/links")
+def saadmin_links():
+    base = _public_base()
+    links = [_sa_link_view(k, v, base) for k, v in _sa_links().items() if isinstance(v, dict)]
+    links.sort(key=lambda x: x["created"], reverse=True)
+    members = []
+    for name, rec in users_load().items():
+        pl = plan_of(rec)
+        with _SA_LOCK:
+            n = len(_SA_IPS.get("U:" + name, {}))
+        members.append({"name": name, "plan": pl["state"], "max": int(rec.get("sa_max", 0) or 0), "ips": n})
+    members.sort(key=lambda m: (m["plan"] != "premium", m["name"]))
+    return jsonify(links=links, members=members, default_max=SA_MAX_IPS)
+
+
+@app.post("/saadmin/link")
+def saadmin_link_new():
+    b = request.get_json(silent=True) or {}
+    label = str(b.get("label") or "").strip()[:40]
+    user = str(b.get("user") or "").strip().lower()
+    if user and user not in users_load():
+        return jsonify(error="العضو ده مش موجود"), 400
+    days = _sa_int(b.get("days"), 0, 3650)
+    lid = os.urandom(5).hex()
+    L = {"label": label or ("رابط " + lid[:4]), "user": user, "max": _sa_int(b.get("max"), -1, 50),
+         "until": int(time.time() + days * 86400) if days else 0, "off": False, "created": int(time.time())}
+    with _SA_FLOCK:
+        d = _sa_links()
+        d[lid] = L
+        try:
+            store_save(SA_LINKS_FILE, d)
+        except Exception as ex:
+            return jsonify(error="تعذّر الحفظ: " + short_err(ex)), 500
+    return jsonify(ok=True, link=_sa_link_view(lid, L, _public_base()))
+
+
+@app.post("/saadmin/link/<lid>")
+def saadmin_link_edit(lid):
+    b = request.get_json(silent=True) or {}
+    with _SA_FLOCK:
+        d = _sa_links()
+        L = d.get(lid)
+        if not isinstance(L, dict):
+            return jsonify(error="الرابط مش موجود"), 404
+        if "label" in b:
+            L["label"] = str(b.get("label") or "").strip()[:40] or L.get("label", "")
+        if "max" in b:
+            L["max"] = _sa_int(b.get("max"), -1, 50)
+        if "days" in b:
+            days = _sa_int(b.get("days"), 0, 3650)
+            L["until"] = int(time.time() + days * 86400) if days else 0
+        if "off" in b:
+            L["off"] = bool(b.get("off"))
+        try:
+            store_save(SA_LINKS_FILE, d)
+        except Exception as ex:
+            return jsonify(error="تعذّر الحفظ: " + short_err(ex)), 500
+    if b.get("clear"):
+        with _SA_LOCK:
+            _SA_IPS.pop("L:" + lid, None)
+    return jsonify(ok=True, link=_sa_link_view(lid, L, _public_base()))
+
+
+@app.delete("/saadmin/link/<lid>")
+def saadmin_link_del(lid):
+    with _SA_FLOCK:
+        d = _sa_links()
+        if lid not in d:
+            return jsonify(error="الرابط مش موجود"), 404
+        d.pop(lid, None)
+        try:
+            store_save(SA_LINKS_FILE, d)
+        except Exception as ex:
+            return jsonify(error="تعذّر الحفظ: " + short_err(ex)), 500
+    with _SA_LOCK:
+        _SA_IPS.pop("L:" + lid, None)
+    return jsonify(ok=True)
+
+
+@app.post("/saadmin/user/<name>")
+def saadmin_user(name):
+    """حد الأجهزة للعضو، وتصفير عدّاد الأجهزة، وقتل رابطه الشخصي (reset)"""
+    name = str(name).lower()
+    b = request.get_json(silent=True) or {}
+    us = users_load()
+    rec = us.get(name)
+    if not rec:
+        return jsonify(error="العضو مش موجود"), 404
+    if "max" in b:
+        rec["sa_max"] = _sa_int(b.get("max"), -1, 50)
+    if b.get("reset"):
+        rec["sav"] = int(rec.get("sav", 0) or 0) + 1
+    users_save(us)
+    if b.get("clear") or b.get("reset"):
+        with _SA_LOCK:
+            _SA_IPS.pop("U:" + name, None)
+    return jsonify(ok=True, name=name, max=int(rec.get("sa_max", 0) or 0))
+
+
+@app.get("/saadmin/user/<name>/link")
+def saadmin_user_link(name):
+    """الأدمن يجيب الرابط الشخصي لعضو (يبعته له بنفسه)"""
+    name = str(name).lower()
+    rec = users_load().get(name)
+    if not rec:
+        return jsonify(error="العضو مش موجود"), 404
+    tk = sa_token(name, int(rec.get("sav", 0) or 0))
+    http = "%s/sa/%s/manifest.json" % (_public_base(), tk)
+    return jsonify(url=http, stremio="stremio://" + http.split("://", 1)[1], plan=plan_of(rec)["state"])
+
