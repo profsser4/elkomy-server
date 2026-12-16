@@ -14899,22 +14899,159 @@ def _sa_deny():
     return _sa_resp({"error": "رابط الإضافة مش شغال: الاشتراك منتهي أو الرابط اتغيّر. افتح الموقع واجلب الرابط الجديد."}, 403)
 
 
+SA_CFG_FILE = os.path.join(DATA_DIR, "sa_cfg.json")
+_SA_CAT_CACHE = {}
+_SA_TT = re.compile(r"tt\d{1,10}")
+_SA_KEY = re.compile(r"[A-Za-z0-9_-]{1,40}")
+
+
+def _sa_cfg():
+    """إعدادات الإضافة اللي الأدمن بيتحكم فيها: cat/streams (تشغيل وإيقاف كلي)، rows (إظهار/إخفاء/اسم لكل صف)، order، hide (أعمال مخفية)"""
+    try:
+        d = store_load(SA_CFG_FILE)
+    except Exception:
+        d = None
+    d = d if isinstance(d, dict) else {}
+    rows = d.get("rows") if isinstance(d.get("rows"), dict) else {}
+    return {"cat": d.get("cat", True) is not False, "streams": d.get("streams", True) is not False,
+            "rows": {str(k): v for k, v in rows.items() if isinstance(v, dict)},
+            "order": [str(x) for x in (d.get("order") or []) if isinstance(x, str)][:100],
+            "hide": [str(x) for x in (d.get("hide") or []) if _SA_TT.fullmatch(str(x))]}
+
+
+def _sa_row_list():
+    """صفوف الموقع بترتيبها + قرار الإظهار في Stremio. كل عنصر: dict فيه e (إدخال الصف) وshow وname وty"""
+    d = ensure_catalogs()
+    amap = {a["id"]: a for a in d["addons"]}
+    cfg = _sa_cfg()
+    out = []
+    for idx, e in enumerate(home_layout(d)):
+        if not (e.get("a") in amap or e.get("a") == "_dub"):
+            continue
+        k = str(e.get("k") or "")
+        if not _SA_KEY.fullmatch(k):
+            continue
+        ov = cfg["rows"].get(k, {})
+        show = bool(ov["show"]) if "show" in ov else bool(e.get("on"))
+        name = (ov.get("name") or "").strip() or str(e.get("t") or k)
+        ty = "series" if e.get("ty") == "series" else "movie"
+        out.append({"k": k, "e": e, "show": show, "name": name[:60], "ty": ty, "site_on": bool(e.get("on")), "idx": idx})
+    order = cfg["order"]
+    out.sort(key=lambda r: (order.index(r["k"]) if r["k"] in order else 1000 + r["idx"]))
+    return out, amap, cfg
+
+
 @app.get("/sa/<tk>/manifest.json")
 def sa_manifest(tk):
     a = sa_auth(tk)
     if not a:
         return _sa_deny()
+    cfg = _sa_cfg()
+    cats, res = [], ["stream"]
+    if cfg["cat"]:
+        try:
+            rows_, _, _ = _sa_row_list()
+            cats = [{"type": r["ty"], "id": "sa-" + r["k"], "name": r["name"], "extra": []} for r in rows_ if r["show"]][:60]
+        except Exception as ex:
+            print("[sa] manifest rows failed:", short_err(ex), flush=True)
+        if cats:
+            res = ["catalog", "stream"]
     return _sa_resp({
         "id": "com.torflix.private",
-        "version": "1.0.0",
+        "version": "1.1.0",
         "name": "TorFlix",
-        "description": "نسخ شغالة من مصادر TorFlix (للمشتركين)",
-        "resources": ["stream"],
+        "description": "قوائم ونسخ شغالة من TorFlix (للمشتركين)",
+        "resources": res,
         "types": ["movie", "series"],
         "idPrefixes": ["tt"],
-        "catalogs": [],
+        "catalogs": cats,
         "behaviorHints": {"configurable": False, "configurationRequired": False},
     })
+
+
+def _sa_metas(e, amap, ty):
+    """عناصر الصف كـmetas لـStremio (id = IMDb). الأعمال من غير IMDb بتتحوّل من TMDB (بكاش)."""
+    got, seen = [], set()
+    for s_ in [e] + [dict(e, a=m["a"], ty=m["ty"], c=m["c"], g=m.get("g", "")) for m in (e.get("m") or [])]:
+        try:
+            if s_["a"] == "_dub":
+                part = dub_items()
+            elif s_["a"] in amap:
+                part = cat_items(amap[s_["a"]], s_)
+            else:
+                continue
+        except Exception as ex:
+            print("[sa] row items failed:", short_err(ex), flush=True)
+            continue
+        for x in part:
+            kk = x.get("imdb") or x.get("id") or x.get("title")
+            if kk in seen:
+                continue
+            seen.add(kk)
+            got.append(x)
+
+    def conv(x):
+        kind = "series" if x.get("type") == "tv" else "movie"
+        if kind != ty:
+            return None
+        imdb = x.get("imdb") or ""
+        if not imdb and str(x.get("id") or "").isdigit():
+            try:
+                imdb = _imdb_of("tv" if kind == "series" else "movie", x["id"])
+            except Exception:
+                imdb = ""
+        if not _SA_TT.fullmatch(str(imdb)) or not x.get("title"):
+            return None
+        m = {"id": imdb, "type": kind, "name": str(x["title"])[:120], "posterShape": "poster"}
+        if x.get("poster"):
+            m["poster"] = x["poster"]
+        if x.get("year"):
+            m["releaseInfo"] = str(x["year"])[:4]
+        return m
+    try:
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            res = list(ex.map(conv, got[:60]))
+    except Exception:
+        res = [conv(x) for x in got[:60]]
+    return [m for m in res if m]
+
+
+def _sa_row_metas(r, amap):
+    hit = _SA_CAT_CACHE.get(r["k"])
+    if hit and time.time() - hit[0] < 600:
+        return hit[1]
+    metas = _sa_metas(r["e"], amap, r["ty"])
+    if metas:
+        _SA_CAT_CACHE[r["k"]] = (time.time(), metas)
+        if len(_SA_CAT_CACHE) > 200:
+            _SA_CAT_CACHE.clear()
+    return metas
+
+
+@app.get("/sa/<tk>/catalog/<typ>/<path:cid>")
+def sa_catalog(tk, typ, cid):
+    a = sa_auth(tk)
+    if not a:
+        return _sa_deny()
+    if a["role"] != "admin" and not _sa_ip_ok(a):
+        return _sa_resp({"metas": []})
+    parts = [x for x in re.sub(r"\.json$", "", cid).split("/") if x]
+    cat_id, extra = (parts[0] if parts else ""), "/".join(parts[1:])
+    cfg = _sa_cfg()
+    if typ not in ("movie", "series") or not cat_id.startswith("sa-") or not cfg["cat"]:
+        return _sa_resp({"metas": []})
+    m_ = re.search(r"skip=(\d+)", extra)
+    if m_ and int(m_.group(1)) > 0:            # الصف كله بيرجع مرة واحدة
+        return _sa_resp({"metas": []})
+    try:
+        rows_, amap, _ = _sa_row_list()
+        r = next((x for x in rows_ if x["k"] == cat_id[3:] and x["show"] and x["ty"] == typ), None)
+        metas = _sa_row_metas(r, amap) if r else []
+    except Exception as ex:
+        print("[sa] catalog failed:", short_err(ex), flush=True)
+        metas = []
+    hide = set(cfg["hide"])
+    return _sa_resp({"metas": [m for m in metas if m["id"] not in hide]})
 
 
 def _sa_hsize(n):
@@ -14982,6 +15119,9 @@ def sa_stream(tk, typ, vid):
     if typ not in ("movie", "series") or not m:
         return _sa_resp({"streams": []})
     imdb, s, e = m.group(1), m.group(2) or "", m.group(3) or ""
+    cfg = _sa_cfg()
+    if not cfg["streams"] or imdb in set(cfg["hide"]):
+        return _sa_resp({"streams": []})
     try:
         items = _sa_collect(user, role, typ, imdb, s, e)
     except Exception as ex:
@@ -15225,4 +15365,72 @@ def saadmin_user_link(name):
     tk = sa_token(name, int(rec.get("sav", 0) or 0))
     http = "%s/sa/%s/manifest.json" % (_public_base(), tk)
     return jsonify(url=http, stremio="stremio://" + http.split("://", 1)[1], plan=plan_of(rec)["state"])
+
+
+# ---------------- تحكم الأدمن في اللي بيظهر في Stremio (/saadmin/cfg) ----------------
+@app.get("/saadmin/cfg")
+def saadmin_cfg_get():
+    rows_, _, cfg = _sa_row_list()
+    return jsonify(cat=cfg["cat"], streams=cfg["streams"], hide=cfg["hide"],
+                   rows=[{"k": r["k"], "name": r["name"], "title": str(r["e"].get("t") or r["k"]), "ty": r["ty"],
+                          "show": r["show"], "site_on": r["site_on"]} for r in rows_])
+
+
+@app.post("/saadmin/cfg")
+def saadmin_cfg_set():
+    b = request.get_json(silent=True) or {}
+    with _SA_FLOCK:
+        c = _sa_cfg()
+        for f in ("cat", "streams"):
+            if f in b:
+                c[f] = bool(b[f])
+        if isinstance(b.get("rows"), dict):
+            for k, v in b["rows"].items():
+                if not _SA_KEY.fullmatch(str(k)) or not isinstance(v, dict):
+                    continue
+                cur = c["rows"].setdefault(str(k), {})
+                if "show" in v:
+                    if v["show"] is None:
+                        cur.pop("show", None)
+                    else:
+                        cur["show"] = bool(v["show"])
+                if "name" in v:
+                    nm = str(v["name"] or "").strip()[:60]
+                    if nm:
+                        cur["name"] = nm
+                    else:
+                        cur.pop("name", None)
+                if not cur:
+                    c["rows"].pop(str(k), None)
+        if isinstance(b.get("order"), list):
+            c["order"] = [str(x) for x in b["order"] if _SA_KEY.fullmatch(str(x))][:100]
+        hide = list(c["hide"])
+        for x in (b.get("hide_add") or []) if isinstance(b.get("hide_add"), list) else []:
+            x = str(x).strip().lower()
+            if _SA_TT.fullmatch(x) and x not in hide and len(hide) < 3000:
+                hide.append(x)
+        if isinstance(b.get("hide_del"), list):
+            gone = {str(x).strip().lower() for x in b["hide_del"]}
+            hide = [x for x in hide if x not in gone]
+        c["hide"] = hide
+        try:
+            store_save(SA_CFG_FILE, c)
+        except Exception as ex:
+            return jsonify(error="تعذّر الحفظ: " + short_err(ex)), 500
+    _SA_CAT_CACHE.clear()
+    return saadmin_cfg_get()
+
+
+@app.get("/saadmin/rowitems")
+def saadmin_rowitems():
+    """معاينة صف (اللي هيظهر في Stremio) مع زرار إخفاء لكل عمل"""
+    k = str(request.args.get("k") or "")
+    rows_, amap, cfg = _sa_row_list()
+    r = next((x for x in rows_ if x["k"] == k), None)
+    if not r:
+        return jsonify(error="الصف مش موجود"), 404
+    hide = set(cfg["hide"])
+    items = [{"id": m["id"], "name": m["name"], "poster": m.get("poster", ""), "year": m.get("releaseInfo", ""),
+              "hidden": m["id"] in hide} for m in _sa_row_metas(r, amap)]
+    return jsonify(name=r["name"], ty=r["ty"], items=items)
 
